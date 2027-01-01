@@ -45,28 +45,46 @@ public final class FastDoubleTag implements FastNumericTag {
         return this;
     }
 
+    static byte floorToByte(double v) {
+        long floored = (long) Math.floor(v);
+        if (floored > Byte.MAX_VALUE) {
+            return Byte.MAX_VALUE;
+        }
+        if (floored < Byte.MIN_VALUE) {
+            return Byte.MIN_VALUE;
+        }
+        return (byte) floored;
+    }
+
+    static short floorToShort(double v) {
+        long floored = (long) Math.floor(v);
+        if (floored > Short.MAX_VALUE) {
+            return Short.MAX_VALUE;
+        }
+        if (floored < Short.MIN_VALUE) {
+            return Short.MIN_VALUE;
+        }
+        return (short) floored;
+    }
+
     @Override
     public byte byteValue() {
-        return (byte) ((int) Math.floor(value()) & 0xFF);
+        return floorToByte(value());
     }
 
     @Override
     public short shortValue() {
-        return (short) ((int) Math.floor(value()) & 0xFFFF);
+        return floorToShort(value());
     }
 
     @Override
     public int intValue() {
-        double v = value();
-        int i = (int) v;
-        return v < i ? i - 1 : i;
+        return (int) Math.floor(value());
     }
 
     @Override
     public long longValue() {
-        double v = value();
-        long l = (long) v;
-        return v < l ? l - 1L : l;
+        return (long) Math.floor(value());
     }
 
     @Override

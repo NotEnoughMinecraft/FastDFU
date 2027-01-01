@@ -47,24 +47,22 @@ public final class FastFloatTag implements FastNumericTag {
 
     @Override
     public byte byteValue() {
-        return (byte) ((int) Math.floor(value()) & 0xFF);
+        return FastDoubleTag.floorToByte(value());
     }
 
     @Override
     public short shortValue() {
-        return (short) ((int) Math.floor(value()) & 0xFFFF);
+        return FastDoubleTag.floorToShort(value());
     }
 
     @Override
     public int intValue() {
-        float v = value();
-        int i = (int) v;
-        return v < i ? i - 1 : i;
+        return (int) Math.floor(value());
     }
 
     @Override
     public long longValue() {
-        return (long) value();
+        return (long) Math.floor(value());
     }
 
     @Override

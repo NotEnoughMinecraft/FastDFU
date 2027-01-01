@@ -415,7 +415,12 @@ def format_double_bits(raw: bytes) -> str:
     return f"{val!r} (bits=0x{bits:016x})"
 
 
-def parse_nbt(buf: bytes, allow_trailing: bool = True) -> NbtDocument:
+def parse_nbt(
+    buf: bytes,
+    allow_trailing: bool = True,
+    allow_duplicate_keys: bool = False,
+    duplicate_keys: Optional[list[str]] = None,
+) -> NbtDocument:
     """Iteratively parse a binary NBT document preserving exact types and raw bytes."""
     end = len(buf)
     if end == 0:
@@ -534,7 +539,10 @@ def parse_nbt(buf: bytes, allow_trailing: bool = True) -> NbtDocument:
                 raise NbtParseError(f"invalid tag type {tt} in TAG_Compound at {pos - 1}")
             key, pos = _read_mutf8(buf, pos, end)
             if key in d:
-                raise NbtParseError(f"duplicate compound key {format_mutf8(key)} at {pos}")
+                if not allow_duplicate_keys:
+                    raise NbtParseError(f"duplicate compound key {format_mutf8(key)} at {pos}")
+                if duplicate_keys is not None:
+                    duplicate_keys.append(format_mutf8(key))
             val, pos, _ = push_container(tt, pos)
             d[key] = NbtTag(tt, val)
         else:
@@ -1077,6 +1085,7 @@ def _compare_region_files(
     report: DiffReport,
     ignore_nbt_patterns: list[re.Pattern[str]],
     max_diffs_per_file: int,
+    allow_duplicate_keys: bool = False,
 ) -> tuple[set[Path], set[Path]]:
     report.files_compared += 1
     data_a = path_a.read_bytes()
@@ -1205,18 +1214,38 @@ def _compare_region_files(
             report.chunks_semantic_match += 1
             continue
 
+        dups_a: list[str] = []
+        dups_b: list[str] = []
         try:
-            doc_a = parse_nbt(raw_a, allow_trailing=True)
+            doc_a = parse_nbt(
+                raw_a,
+                allow_trailing=True,
+                allow_duplicate_keys=allow_duplicate_keys,
+                duplicate_keys=dups_a if allow_duplicate_keys else None,
+            )
         except Exception as exc:
             report.chunks_errors += 1
             file_errors.append(f"{loc_tag}: NBT parse error in A: {exc}")
             continue
         try:
-            doc_b = parse_nbt(raw_b, allow_trailing=True)
+            doc_b = parse_nbt(
+                raw_b,
+                allow_trailing=True,
+                allow_duplicate_keys=allow_duplicate_keys,
+                duplicate_keys=dups_b if allow_duplicate_keys else None,
+            )
         except Exception as exc:
             report.chunks_errors += 1
             file_errors.append(f"{loc_tag}: NBT parse error in B: {exc}")
             continue
+        if dups_a:
+            report.warnings.append(
+                f"A:{rel} {loc_tag}: allowed {len(dups_a)} duplicate compound key(s) (first={dups_a[0]})"
+            )
+        if dups_b:
+            report.warnings.append(
+                f"B:{rel} {loc_tag}: allowed {len(dups_b)} duplicate compound key(s) (first={dups_b[0]})"
+            )
 
         total_d, sample_d = diff_nbt_documents(
             doc_a, doc_b, max_diffs=max(1, max_diffs_per_file), ignore_nbt_patterns=ignore_nbt_patterns
@@ -1254,6 +1283,7 @@ def _compare_dat_files(
     report: DiffReport,
     ignore_nbt_patterns: list[re.Pattern[str]],
     max_diffs_per_file: int,
+    allow_duplicate_keys: bool = False,
 ) -> None:
     report.files_compared += 1
     raw_file_a = path_a.read_bytes()
@@ -1282,16 +1312,36 @@ def _compare_dat_files(
         report.files_semantic_match += 1
         return
 
+    dups_a: list[str] = []
+    dups_b: list[str] = []
     try:
-        doc_a = parse_nbt(nbt_a, allow_trailing=True)
+        doc_a = parse_nbt(
+            nbt_a,
+            allow_trailing=True,
+            allow_duplicate_keys=allow_duplicate_keys,
+            duplicate_keys=dups_a if allow_duplicate_keys else None,
+        )
     except Exception as exc:
         report.files_errors.append({"file": rel, "errors": [f"NBT parse error in A: {exc}"]})
         return
     try:
-        doc_b = parse_nbt(nbt_b, allow_trailing=True)
+        doc_b = parse_nbt(
+            nbt_b,
+            allow_trailing=True,
+            allow_duplicate_keys=allow_duplicate_keys,
+            duplicate_keys=dups_b if allow_duplicate_keys else None,
+        )
     except Exception as exc:
         report.files_errors.append({"file": rel, "errors": [f"NBT parse error in B: {exc}"]})
         return
+    if dups_a:
+        report.warnings.append(
+            f"A:{rel}: allowed {len(dups_a)} duplicate compound key(s) (first={dups_a[0]})"
+        )
+    if dups_b:
+        report.warnings.append(
+            f"B:{rel}: allowed {len(dups_b)} duplicate compound key(s) (first={dups_b[0]})"
+        )
 
     total_d, sample_d = diff_nbt_documents(
         doc_a, doc_b, max_diffs=max_diffs_per_file, ignore_nbt_patterns=ignore_nbt_patterns
@@ -1373,6 +1423,7 @@ def compare_paths(
     ignore_nbt_paths: Optional[list[str]] = None,
     max_diffs: int = 50,
     max_diffs_per_file: int = 10,
+    allow_duplicate_keys: bool = False,
 ) -> DiffReport:
     ignore_globs = ignore_paths or []
     ignore_nbt_patterns: list[re.Pattern[str]] = []
@@ -1387,11 +1438,23 @@ def compare_paths(
         kind = _file_kind(path_a.name)
         if kind == "region":
             _compare_region_files(
-                path_a.name, path_a, path_b, report, ignore_nbt_patterns, max_diffs_per_file
+                path_a.name,
+                path_a,
+                path_b,
+                report,
+                ignore_nbt_patterns,
+                max_diffs_per_file,
+                allow_duplicate_keys=allow_duplicate_keys,
             )
         elif kind == "nbt":
             _compare_dat_files(
-                path_a.name, path_a, path_b, report, ignore_nbt_patterns, max_diffs_per_file
+                path_a.name,
+                path_a,
+                path_b,
+                report,
+                ignore_nbt_patterns,
+                max_diffs_per_file,
+                allow_duplicate_keys=allow_duplicate_keys,
             )
         else:
             _compare_raw_files(path_a.name, path_a, path_b, report)
@@ -1412,7 +1475,13 @@ def compare_paths(
     for rel in common_rels:
         if _file_kind(rel) == "region":
             ra, rb = _compare_region_files(
-                rel, files_a[rel], files_b[rel], report, ignore_nbt_patterns, max_diffs_per_file
+                rel,
+                files_a[rel],
+                files_b[rel],
+                report,
+                ignore_nbt_patterns,
+                max_diffs_per_file,
+                allow_duplicate_keys=allow_duplicate_keys,
             )
             referenced_mcc_a.update(ra)
             referenced_mcc_b.update(rb)
@@ -1428,7 +1497,13 @@ def compare_paths(
             _compare_raw_files(rel, files_a[rel], files_b[rel], report)
         elif kind == "nbt":
             _compare_dat_files(
-                rel, files_a[rel], files_b[rel], report, ignore_nbt_patterns, max_diffs_per_file
+                rel,
+                files_a[rel],
+                files_b[rel],
+                report,
+                ignore_nbt_patterns,
+                max_diffs_per_file,
+                allow_duplicate_keys=allow_duplicate_keys,
             )
         else:
             _compare_raw_files(rel, files_a[rel], files_b[rel], report)
@@ -1535,6 +1610,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--strict-compression", action="store_true")
     parser.add_argument("--strict-layout", action="store_true")
     parser.add_argument("--strict-all-meta", action="store_true")
+    parser.add_argument(
+        "--allow-duplicate-keys",
+        action="store_true",
+        help="Accept duplicate compound keys with vanilla last-wins semantics (emits warnings)",
+    )
     parser.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1549,6 +1629,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         ignore_nbt_paths=args.ignore_nbt_path,
         max_diffs=args.max_diffs,
         max_diffs_per_file=args.max_diffs_per_file,
+        allow_duplicate_keys=args.allow_duplicate_keys,
     )
 
     if args.json is not None:

@@ -8,7 +8,15 @@ import java.nio.charset.StandardCharsets;
  * by exact binary NBT size without allocating any tags or decoding strings.
  */
 public final class RawDataVersionPatcher {
+    /**
+     * Sentinel returned when the target key is absent. Collides with the literal value
+     * {@code Integer.MIN_VALUE}; callers that cannot treat it as a safe fallback should parse fully.
+     */
     public static final int ABSENT = Integer.MIN_VALUE;
+    /**
+     * Sentinel returned when input is malformed or the target key has a non-{@code TAG_Int} type.
+     * Collides with the literal value {@code Integer.MIN_VALUE + 1}.
+     */
     public static final int INVALID = Integer.MIN_VALUE + 1;
 
     private static final byte[] DATA_VERSION_KEY = "DataVersion".getBytes(StandardCharsets.UTF_8);
@@ -18,9 +26,11 @@ public final class RawDataVersionPatcher {
 
     /**
      * Scans only top-level entries of the root compound in {@code nbt[off .. off + len)}.
+     * Duplicate keys follow vanilla last-wins semantics.
      *
      * @return the {@code TAG_Int} value of top-level {@code "DataVersion"},
      *         {@link #ABSENT} if absent, or {@link #INVALID} if malformed or wrong type.
+     *         Literal values equal to {@link #ABSENT} or {@link #INVALID} are indistinguishable from sentinels.
      */
     public static int peekDataVersion(byte[] nbt, int off, int len) {
         return peekTopLevelInt(nbt, off, len, DATA_VERSION_KEY);
@@ -28,8 +38,10 @@ public final class RawDataVersionPatcher {
 
     /**
      * Scans only top-level entries of the root compound for {@code utf8KeyBytes} as a {@code TAG_Int}.
+     * Duplicate keys follow vanilla last-wins semantics.
      *
      * @return the {@code TAG_Int} value, {@link #ABSENT} if absent, or {@link #INVALID} if malformed or wrong type.
+     *         Literal values equal to {@link #ABSENT} or {@link #INVALID} are indistinguishable from sentinels.
      */
     public static int peekTopLevelInt(byte[] nbt, int off, int len, byte[] utf8KeyBytes) {
         int valOff = findTopLevelIntOffset(nbt, off, len, utf8KeyBytes);

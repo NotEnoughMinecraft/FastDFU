@@ -79,6 +79,12 @@ public final class FastStringTag implements FastTag {
         return TAG_STRING;
     }
 
+    /**
+     * Compares raw Modified UTF-8 wire bytes when both tags carry cached bytes (preserving
+     * non-canonical encoding differences such as {@code 0x00} vs {@code 0xC0 0x80}), and falls
+     * back to decoded {@link String} equality when either side has no cached bytes.
+     * Use {@link #equals(Object)} for a strict equivalence relation matching vanilla {@code StringTag}.
+     */
     @Override
     public boolean exactEquals(FastTag other) {
         if (this == other) {
@@ -103,7 +109,7 @@ public final class FastStringTag implements FastTag {
 
     @Override
     public boolean equals(Object obj) {
-        return obj instanceof FastStringTag s && exactEquals(s);
+        return obj instanceof FastStringTag s && this.value.equals(s.value);
     }
 
     @Override

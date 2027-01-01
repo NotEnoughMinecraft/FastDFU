@@ -215,6 +215,38 @@ public final class FastNbtTest {
         FastCompoundTag roundBridge = FastNbtBridge.fromVanilla(vanilla);
         checkEq(negZeroF, ((FastFloatTag) roundBridge.get("nf")).rawBits(), "bridge round-trip -0.0f");
         checkEq(negZeroD, ((FastDoubleTag) roundBridge.get("nd")).rawBits(), "bridge round-trip -0.0d");
+
+        // Numeric conversion parity with vanilla FloatTag / DoubleTag (floor + saturated byte/short casts).
+        float[] floatSamples = {
+                0.0f, -0.0f, -1.5f, 1.9f, -128.1f, 127.9f, 300.0f, -300.5f,
+                32767.9f, -32768.1f, 40000.0f, -40000.0f,
+                Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY,
+                -2147483648.0f, Math.nextDown(-2147483648.0f), 2147483648.0f,
+                Math.nextDown((float) Long.MIN_VALUE), (float) Long.MAX_VALUE
+        };
+        for (float fv : floatSamples) {
+            FloatTag vt = FloatTag.valueOf(fv);
+            FastFloatTag ft = FastFloatTag.valueOf(fv);
+            checkEq(vt.byteValue(), ft.byteValue(), "FloatTag.byteValue parity for " + fv);
+            checkEq(vt.shortValue(), ft.shortValue(), "FloatTag.shortValue parity for " + fv);
+            checkEq(vt.intValue(), ft.intValue(), "FloatTag.intValue parity for " + fv);
+            checkEq(vt.longValue(), ft.longValue(), "FloatTag.longValue parity for " + fv);
+        }
+        double[] doubleSamples = {
+                0.0d, -0.0d, -1.5d, 1.9d, -128.1d, 127.9d, 300.0d, -300.5d,
+                32767.9d, -32768.1d, 40000.0d, -40000.0d,
+                Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY,
+                -2147483648.5d, 2147483648.5d,
+                Math.nextDown((double) Long.MIN_VALUE), 1e20d, -1e20d
+        };
+        for (double dv : doubleSamples) {
+            DoubleTag vt = DoubleTag.valueOf(dv);
+            FastDoubleTag ft = FastDoubleTag.valueOf(dv);
+            checkEq(vt.byteValue(), ft.byteValue(), "DoubleTag.byteValue parity for " + dv);
+            checkEq(vt.shortValue(), ft.shortValue(), "DoubleTag.shortValue parity for " + dv);
+            checkEq(vt.intValue(), ft.intValue(), "DoubleTag.intValue parity for " + dv);
+            checkEq(vt.longValue(), ft.longValue(), "DoubleTag.longValue parity for " + dv);
+        }
     }
 
     private static void testModifiedUtf8AndCesu8() throws IOException {
@@ -255,6 +287,20 @@ public final class FastNbtTest {
         byte[] maxBytes = FastNbtIo.write(maxTag);
         checkEq(max3Byte, vanillaRead(maxBytes).getString("max").orElseThrow(), "65535-byte string readable by vanilla");
         checkEq(max3Byte, FastNbtIo.read(maxBytes, 0, maxBytes.length).getString("max"), "65535-byte string round-trip");
+
+        // Non-canonical MUTF-8 (0x00) vs canonical (0xC0 0x80) decode identically to "\u0000":
+        // equals/hashCode must stay transitive and match vanilla StringTag, while exactEquals preserves wire difference.
+        byte[] nonCanonicalRaw = {0x00};
+        byte[] canonicalRaw = {(byte) 0xC0, (byte) 0x80};
+        FastStringTag nonCanonical = FastStringTag.ofDecodedWithRaw("\u0000", nonCanonicalRaw, 0, nonCanonicalRaw.length);
+        FastStringTag canonical = FastStringTag.ofDecodedWithRaw("\u0000", canonicalRaw, 0, canonicalRaw.length);
+        FastStringTag plain = FastStringTag.valueOf("\u0000");
+        check(nonCanonical.equals(canonical), "non-canonical 0x00 equals canonical 0xC0 0x80");
+        check(nonCanonical.equals(plain), "non-canonical 0x00 equals valueOf");
+        check(canonical.equals(plain), "canonical 0xC0 0x80 equals valueOf");
+        checkEq(plain.hashCode(), nonCanonical.hashCode(), "non-canonical hashCode matches valueOf");
+        checkEq(plain.hashCode(), canonical.hashCode(), "canonical hashCode matches valueOf");
+        check(!nonCanonical.exactEquals(canonical), "exactEquals still distinguishes raw 0x00 vs 0xC0 0x80");
     }
 
     private static void testLongStringFallback() throws IOException {

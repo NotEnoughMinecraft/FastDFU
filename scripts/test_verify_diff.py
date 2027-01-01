@@ -384,6 +384,35 @@ class VerifyDiffTests(unittest.TestCase):
             self.assertEqual(rep.chunks_errors, 1)
             self.assertEqual(rep.chunks_semantic_match, 0)
 
+    def test_duplicate_compound_key_allowed_last_wins(self):
+        dup = bytearray([vd.TAG_COMPOUND, 0, 0])
+        dup.extend(bytes([vd.TAG_INT]) + _enc_str(b"dup") + struct.pack(">i", 1))
+        dup.extend(bytes([vd.TAG_INT]) + _enc_str(b"dup") + struct.pack(">i", 2))
+        dup.append(vd.TAG_END)
+        seen: list[str] = []
+        doc = vd.parse_nbt(bytes(dup), allow_duplicate_keys=True, duplicate_keys=seen)
+        self.assertEqual(doc.root_value[b"dup"].value, 2)
+        self.assertEqual(len(seen), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            root_a = Path(td) / "a"
+            root_b = Path(td) / "b"
+            canonical = enc_nbt_root({"dup": (vd.TAG_INT, 2)})
+            write_region(root_a / "region" / "r.0.0.mca", {(0, 0): (vd.COMP_ZLIB, zlib.compress(bytes(dup)), 10, False)})
+            write_region(root_b / "region" / "r.0.0.mca", {(0, 0): (vd.COMP_ZLIB, zlib.compress(canonical), 10, False)})
+
+            strict_rep = vd.compare_paths(root_a, root_b)
+            self.assertTrue(strict_rep.has_semantic_failures())
+            self.assertEqual(strict_rep.chunks_errors, 1)
+
+            allow_rep = vd.compare_paths(root_a, root_b, allow_duplicate_keys=True)
+            self.assertFalse(allow_rep.has_semantic_failures())
+            self.assertEqual(allow_rep.chunks_semantic_match, 1)
+            self.assertTrue(any("duplicate compound key" in w for w in allow_rep.warnings))
+
+            # CLI flag path
+            self.assertEqual(vd.main([str(root_a), str(root_b), "--allow-duplicate-keys", "--quiet"]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
