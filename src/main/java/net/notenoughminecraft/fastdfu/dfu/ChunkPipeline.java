@@ -24,6 +24,7 @@ import net.minecraft.nbt.Tag;
 import net.minecraft.util.datafix.DataFixTypes;
 import net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6;
 import net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11;
+import net.notenoughminecraft.fastdfu.io.AtomicFiles;
 import net.notenoughminecraft.fastdfu.io.ByteSlice;
 import net.notenoughminecraft.fastdfu.io.McaFile;
 import net.notenoughminecraft.fastdfu.io.RegionCodec;
@@ -233,7 +234,7 @@ public final class ChunkPipeline {
         // Do NOT initialize StandaloneDfu eagerly — pure 1.21.11 (4671) and 26.4.1 (5141) worlds
         // complete with zero DFU/Mojang initialization!
 
-        List<DiscoveredDimension> dimensions = discoverDimensions(options.worldDir());
+        List<AtomicFiles.DiscoveredDimension> dimensions = discoverDimensions(options.worldDir());
         int writeTimestamp = (int) (options.epochMillis() / 1000L);
         int threads = Math.max(1, options.threads());
 
@@ -246,9 +247,10 @@ public final class ChunkPipeline {
         double poiMs = 0.0;
         double regionMs = 0.0;
 
+        AtomicInteger workerId = new AtomicInteger();
         ExecutorService pool = threads > 1
                 ? Executors.newFixedThreadPool(threads, r -> {
-                    Thread t = new Thread(r, "fastdfu-worker");
+                    Thread t = new Thread(r, "fastdfu-worker-" + workerId.incrementAndGet());
                     t.setDaemon(true);
                     return t;
                 })
@@ -295,39 +297,16 @@ public final class ChunkPipeline {
                 (System.nanoTime() - totalStart) / 1_000_000.0);
     }
 
-    private record DiscoveredDimension(String id, Path dir) {
-    }
-
-    private static List<DiscoveredDimension> discoverDimensions(Path worldDir) throws IOException {
-        Path dimsRoot = worldDir.resolve("dimensions");
-        List<DiscoveredDimension> dims = new ArrayList<>();
-        if (!Files.isDirectory(dimsRoot)) {
-            return dims;
-        }
-        try (Stream<Path> namespaces = Files.list(dimsRoot)) {
-            for (Path ns : namespaces.sorted(Comparator.comparing(p -> p.getFileName().toString())).toList()) {
-                if (!Files.isDirectory(ns)) {
-                    continue;
-                }
-                String nsName = ns.getFileName().toString();
-                try (Stream<Path> names = Files.list(ns)) {
-                    for (Path name : names.sorted(Comparator.comparing(p -> p.getFileName().toString())).toList()) {
-                        if (Files.isDirectory(name)) {
-                            dims.add(new DiscoveredDimension(nsName + ":" + name.getFileName().toString(), name));
-                        }
-                    }
-                }
-            }
-        }
-        return dims;
+    private static List<AtomicFiles.DiscoveredDimension> discoverDimensions(Path worldDir) throws IOException {
+        return AtomicFiles.discoverDimensions(worldDir);
     }
 
     private static List<RegionTask> collectTasks(
-            List<DiscoveredDimension> dimensions,
+            List<AtomicFiles.DiscoveredDimension> dimensions,
             Category category,
             Options options) throws IOException {
         List<RegionTask> tasks = new ArrayList<>();
-        for (DiscoveredDimension dim : dimensions) {
+        for (AtomicFiles.DiscoveredDimension dim : dimensions) {
             Path folder = dim.dir().resolve(category.folderName);
             if (!Files.isDirectory(folder)) {
                 continue;
@@ -379,20 +358,31 @@ public final class ChunkPipeline {
         }
 
         // Many region files: dynamic work-stealing across LPT-sorted regions.
+        runIndexed(pool, threads, tasks.size(), idx ->
+                processRegion(tasks.get(idx), options, writeTimestamp, null, stats, posWarnings));
+    }
+
+    @FunctionalInterface
+    private interface IndexedTask {
+        void run(int index) throws IOException;
+    }
+
+    private static void runIndexed(
+            ExecutorService pool, int workers, int count, IndexedTask body) throws IOException {
         AtomicInteger nextIndex = new AtomicInteger();
-        List<Callable<Void>> workers = new ArrayList<>(threads);
-        for (int i = 0; i < threads; i++) {
-            workers.add(() -> {
+        List<Callable<Void>> jobs = new ArrayList<>(workers);
+        for (int w = 0; w < workers; w++) {
+            jobs.add(() -> {
                 while (true) {
                     int idx = nextIndex.getAndIncrement();
-                    if (idx >= tasks.size()) {
+                    if (idx >= count) {
                         return null;
                     }
-                    processRegion(tasks.get(idx), options, writeTimestamp, null, stats, posWarnings);
+                    body.run(idx);
                 }
             });
         }
-        runAll(pool, workers);
+        runAll(pool, jobs);
     }
 
     private static void processRegion(
@@ -415,21 +405,8 @@ public final class ChunkPipeline {
 
         ChunkOutcome[] outcomes = new ChunkOutcome[count];
         if (chunkPool != null && count >= 16) {
-            int workers = Math.min(options.threads(), count);
-            AtomicInteger nextIdx = new AtomicInteger();
-            List<Callable<Void>> jobs = new ArrayList<>(workers);
-            for (int w = 0; w < workers; w++) {
-                jobs.add(() -> {
-                    while (true) {
-                        int i = nextIdx.getAndIncrement();
-                        if (i >= count) {
-                            return null;
-                        }
-                        outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp);
-                    }
-                });
-            }
-            runAll(chunkPool, jobs);
+            runIndexed(chunkPool, Math.min(options.threads(), count), count, i ->
+                    outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp));
         } else {
             for (int i = 0; i < count; i++) {
                 outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp);
@@ -554,6 +531,12 @@ public final class ChunkPipeline {
             if (RawDataVersionPatcher.patchDataVersionInPlace(patchBuf, patchOff, patchLen, targetVersion)) {
                 ByteSlice compressed = RegionCodec.compress(
                         outVersionId, patchBuf, patchOff, patchLen, options.deflateLevel());
+                if (outVersionId == RegionCodec.VERSION_NONE && compressed.data() == raw.data()) {
+                    // Input came from RegionCodec's thread-local scratch buffer; copy before reuse.
+                    byte[] owned = Arrays.copyOfRange(
+                            compressed.data(), compressed.offset(), compressed.offset() + compressed.length());
+                    compressed = new ByteSlice(owned, 0, owned.length);
+                }
                 McaFile.EncodedChunk enc = new McaFile.EncodedChunk(
                         slot.localX(), slot.localZ(), slot.chunkX(), slot.chunkZ(),
                         writeTimestamp, outVersionId,
@@ -636,55 +619,90 @@ public final class ChunkPipeline {
         }
 
         if (useFastOps || (rawVersionFast >= targetVersion && legacy == null)) {
-            if (legacy != null) {
-                FastCompoundTag ctx1493 = task.fastContextTag1493();
+            return upgradeWithFastOps(
+                    task, slot, options, writeTimestamp, outVersionId,
+                    fastTag, rawVersionFast, legacy, fastPathBailout);
+        }
+        return upgradeWithVanillaDfu(
+                task, slot, options, writeTimestamp, outVersionId,
+                fastTag, legacy, fastPathBailout);
+    }
+
+    private static ChunkOutcome upgradeWithFastOps(
+            RegionTask task,
+            McaFile.ChunkSlot slot,
+            Options options,
+            int writeTimestamp,
+            int outVersionId,
+            FastCompoundTag fastTag,
+            int rawVersionFast,
+            FastFileFixer.LegacyStructureData legacy,
+            boolean fastPathBailout) throws IOException {
+        Category category = task.category();
+        int targetVersion = options.targetVersion();
+        boolean modified = false;
+        boolean legacyMerged = false;
+        boolean posWarning = false;
+
+        if (legacy != null) {
+            fastTag = upgradeChunkTagFast(
+                    fastTag,
+                    category.dataFixType(),
+                    category.defaultVersion,
+                    task.fastContextTag1493(),
+                    FastFileFixer.LEGACY_STRUCTURE_FIX_VERSION);
+            legacy.mergeInto(fastTag);
+            modified = true;
+            legacyMerged = true;
+        }
+
+        int preFixVer = fastTag.getInt("DataVersion", category.defaultVersion);
+        if (category == Category.REGION) {
+            if (preFixVer < targetVersion) {
                 fastTag = upgradeChunkTagFast(
                         fastTag,
                         category.dataFixType(),
                         category.defaultVersion,
-                        ctx1493,
-                        FastFileFixer.LEGACY_STRUCTURE_FIX_VERSION);
-                legacy.mergeInto(fastTag);
-                modified = true;
-                legacyMerged = true;
+                        task.fastContextTag(),
+                        targetVersion);
             }
-
-            if (category == Category.REGION) {
-                int preFixVer = fastTag.getInt("DataVersion", category.defaultVersion);
-                if (preFixVer < targetVersion) {
-                    FastCompoundTag ctx = task.fastContextTag();
-                    fastTag = upgradeChunkTagFast(
-                            fastTag,
-                            category.dataFixType(),
-                            category.defaultVersion,
-                            ctx,
-                            targetVersion);
-                }
-                posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag);
-                if (options.eraseCache()) {
-                    modified |= eraseCacheFast(fastTag);
-                }
-            } else {
-                int preFixVer = fastTag.getInt("DataVersion", category.defaultVersion);
-                if (preFixVer < targetVersion) {
-                    fastTag = upgradeChunkTagFast(
-                            fastTag,
-                            category.dataFixType(),
-                            category.defaultVersion,
-                            null,
-                            targetVersion);
-                }
+            posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag);
+            if (options.eraseCache()) {
+                modified |= eraseCacheFast(fastTag);
             }
-
-            modified |= (rawVersionFast < targetVersion);
-            if (!modified && !options.recreateRegionFiles()) {
-                return new ChunkOutcome(keepSlot(slot), false, false, false, fastPathBailout, false, posWarning);
-            }
-
-            McaFile.EncodedChunk enc = encodeChunk(
-                    slot, writeTimestamp, outVersionId, fastTag, options.deflateLevel());
-            return new ChunkOutcome(enc, true, false, false, fastPathBailout, legacyMerged, posWarning);
+        } else if (preFixVer < targetVersion) {
+            fastTag = upgradeChunkTagFast(
+                    fastTag,
+                    category.dataFixType(),
+                    category.defaultVersion,
+                    null,
+                    targetVersion);
         }
+
+        modified |= (rawVersionFast < targetVersion);
+        if (!modified && !options.recreateRegionFiles()) {
+            return new ChunkOutcome(keepSlot(slot), false, false, false, fastPathBailout, false, posWarning);
+        }
+
+        McaFile.EncodedChunk enc = encodeChunk(
+                slot, writeTimestamp, outVersionId, fastTag, options.deflateLevel());
+        return new ChunkOutcome(enc, true, false, false, fastPathBailout, legacyMerged, posWarning);
+    }
+
+    private static ChunkOutcome upgradeWithVanillaDfu(
+            RegionTask task,
+            McaFile.ChunkSlot slot,
+            Options options,
+            int writeTimestamp,
+            int outVersionId,
+            FastCompoundTag fastTag,
+            FastFileFixer.LegacyStructureData legacy,
+            boolean fastPathBailout) throws IOException {
+        Category category = task.category();
+        int targetVersion = options.targetVersion();
+        boolean modified = false;
+        boolean legacyMerged = false;
+        boolean posWarning = false;
 
         CompoundTag tag = FastNbtBridge.toVanilla(fastTag);
         int rawVersion = tag.getIntOr("DataVersion", -1);
@@ -702,8 +720,8 @@ public final class ChunkPipeline {
             legacyMerged = true;
         }
 
+        int preFixVer = tag.getIntOr("DataVersion", category.defaultVersion);
         if (category == Category.REGION) {
-            int preFixVer = tag.getIntOr("DataVersion", category.defaultVersion);
             if (preFixVer < targetVersion) {
                 tag = upgradeChunkTag(tag, category.dataFixType(), category.defaultVersion, task.contextTag(), targetVersion);
             }
@@ -711,11 +729,8 @@ public final class ChunkPipeline {
             if (options.eraseCache()) {
                 modified |= eraseCache(tag);
             }
-        } else {
-            int preFixVer = tag.getIntOr("DataVersion", category.defaultVersion);
-            if (preFixVer < targetVersion) {
-                tag = upgradeChunkTag(tag, category.dataFixType(), category.defaultVersion, null, targetVersion);
-            }
+        } else if (preFixVer < targetVersion) {
+            tag = upgradeChunkTag(tag, category.dataFixType(), category.defaultVersion, null, targetVersion);
         }
 
         // Matches WorldUpgrader: modified |= (rawVersion < targetVersion) (handles missing
@@ -812,10 +827,6 @@ public final class ChunkPipeline {
             }
         }
         return modified;
-    }
-
-    private static FastCompoundTag toFastContext(CompoundTag ctx) {
-        return ctx == null ? null : FastNbtBridge.fromVanilla(ctx);
     }
 
     private static CompoundTag upgradeChunkTag(

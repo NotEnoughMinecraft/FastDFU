@@ -1,8 +1,10 @@
 package net.notenoughminecraft.fastdfu.dfu;
 
+import java.lang.classfile.ClassBuilder;
 import java.lang.classfile.ClassFile;
 import java.lang.classfile.ClassModel;
 import java.lang.classfile.ClassTransform;
+import java.lang.classfile.CodeBuilder;
 import java.lang.classfile.CodeElement;
 import java.lang.classfile.CodeModel;
 import java.lang.classfile.Label;
@@ -84,10 +86,6 @@ public final class DfuPatchAgent {
 
     public static boolean isApplyPatched() {
         return applyPatched || isLoadedClassPatched("com.mojang.datafixers.functions.Apply");
-    }
-
-    public static boolean isAllPatched() {
-        return isFoldPatched() && isCompPatched() && isApplyPatched();
     }
 
     private static boolean isLoadedClassPatched(String binaryName) {
@@ -176,17 +174,15 @@ public final class DfuPatchAgent {
         InvokeDynamicInstruction indyHmapFactory = indys.get(0);
         InvokeDynamicInstruction indyApplyFactory = indys.get(1);
 
+        MethodTypeDesc foldEval0Desc = MethodTypeDesc.of(CD_FUNCTION, CD_DYNAMIC_OPS);
         ClassTransform foldTransform = ClassTransform.dropping(
-                ce -> ce instanceof MethodModel mm && mm.methodName().stringValue().equals("lambda$eval$0"))
+                ce -> isMethod(ce, "lambda$eval$0", foldEval0Desc))
                 .andThen(ClassTransform.endHandler(cb -> {
                     cb.withField(
                             RESOLVED_FIELD,
                             CD_FUNCTION,
                             ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
-                    cb.withField(
-                            ENTRY_FIELD,
-                            CD_OBJECT_ARR,
-                            ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
+                    addEntryField(cb);
 
                     // private Function fastdfu$resolve()
                     cb.withMethodBody(
@@ -270,67 +266,42 @@ public final class DfuPatchAgent {
                     // private Function lambda$eval$0(DynamicOps ops)
                     cb.withMethodBody(
                             "lambda$eval$0",
-                            MethodTypeDesc.of(CD_FUNCTION, CD_DYNAMIC_OPS),
+                            foldEval0Desc,
                             ClassFile.ACC_PRIVATE,
                             code -> {
+                                final int opsSlot = 1;
+                                final int entrySlot = 2;
+                                final int fnSlot = 3;
+                                final int resSlot = 4;
                                 Label entryMiss = code.newLabel();
                                 Label resolvedHit = code.newLabel();
 
-                                // Object[] entry = this.fastdfu$entry;
-                                // if (entry != null && entry[0] == ops) return (Function) entry[1];
-                                code.aload(0);
-                                code.getfield(CD_FOLD, ENTRY_FIELD, CD_OBJECT_ARR);
-                                code.astore(2);
-                                code.aload(2);
-                                code.ifnull(entryMiss);
-                                code.aload(2);
-                                code.iconst_0();
-                                code.aaload();
-                                code.aload(1);
-                                code.if_acmpne(entryMiss);
-                                code.aload(2);
-                                code.iconst_1();
-                                code.aaload();
+                                emitEntryLookup(code, CD_FOLD, opsSlot, entrySlot, entryMiss);
                                 code.checkcast(CD_FUNCTION);
                                 code.areturn();
 
                                 code.labelBinding(entryMiss);
-                                // Function fn = this.fastdfu$resolved;
                                 code.aload(0);
                                 code.getfield(CD_FOLD, RESOLVED_FIELD, CD_FUNCTION);
-                                code.astore(3);
-                                code.aload(3);
+                                code.astore(fnSlot);
+                                code.aload(fnSlot);
                                 code.ifnonnull(resolvedHit);
                                 code.aload(0);
                                 code.invokespecial(CD_FOLD, RESOLVE_METHOD, MethodTypeDesc.of(CD_FUNCTION));
-                                code.astore(3);
+                                code.astore(fnSlot);
                                 code.aload(0);
-                                code.aload(3);
+                                code.aload(fnSlot);
                                 code.putfield(CD_FOLD, RESOLVED_FIELD, CD_FUNCTION);
 
                                 code.labelBinding(resolvedHit);
-                                // Function res = (Function) fn.apply(ops);
-                                code.aload(3);
-                                code.aload(1);
+                                code.aload(fnSlot);
+                                code.aload(opsSlot);
                                 code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
                                 code.checkcast(CD_FUNCTION);
-                                code.astore(4);
+                                code.astore(resSlot);
 
-                                // this.fastdfu$entry = new Object[] { ops, res };
-                                code.aload(0);
-                                code.iconst_2();
-                                code.anewarray(CD_OBJECT);
-                                code.dup();
-                                code.iconst_0();
-                                code.aload(1);
-                                code.aastore();
-                                code.dup();
-                                code.iconst_1();
-                                code.aload(4);
-                                code.aastore();
-                                code.putfield(CD_FOLD, ENTRY_FIELD, CD_OBJECT_ARR);
-
-                                code.aload(4);
+                                emitEntryStore(code, CD_FOLD, opsSlot, resSlot);
+                                code.aload(resSlot);
                                 code.areturn();
                             });
                 }));
@@ -341,115 +312,88 @@ public final class DfuPatchAgent {
         ClassFile cf = ClassFile.of();
         ClassModel model = cf.parse(classBytes);
 
+        MethodTypeDesc compEval1Desc = MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS, CD_OBJECT);
         ClassTransform compTransform = ClassTransform.dropping(
-                ce -> ce instanceof MethodModel mm && mm.methodName().stringValue().equals("lambda$eval$1"))
+                ce -> isMethod(ce, "lambda$eval$1", compEval1Desc))
                 .andThen(ClassTransform.endHandler(cb -> {
-                    cb.withField(
-                            ENTRY_FIELD,
-                            CD_OBJECT_ARR,
-                            ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
+                    addEntryField(cb);
 
                     // private Object lambda$eval$1(DynamicOps ops, Object input)
                     cb.withMethodBody(
                             "lambda$eval$1",
-                            MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS, CD_OBJECT),
+                            compEval1Desc,
                             ClassFile.ACC_PRIVATE,
                             code -> {
+                                final int opsSlot = 1;
+                                final int inputSlot = 2;
+                                final int entrySlot = 3;
+                                final int compiledSlot = 4;
+                                final int curSlot = 5;
+                                final int idxSlot = 6;
+                                final int fnSlot = 7;
                                 Label cacheMiss = code.newLabel();
                                 Label haveCompiled = code.newLabel();
                                 Label loopStart = code.newLabel();
                                 Label loopDone = code.newLabel();
                                 Label fnReady = code.newLabel();
 
-                                // Object[] entry = this.fastdfu$entry;
-                                code.aload(0);
-                                code.getfield(CD_COMP, ENTRY_FIELD, CD_OBJECT_ARR);
-                                code.astore(3);
-                                // if (entry != null && entry[0] == ops) compiled = (Function[]) entry[1];
-                                code.aload(3);
-                                code.ifnull(cacheMiss);
-                                code.aload(3);
-                                code.iconst_0();
-                                code.aaload();
-                                code.aload(1);
-                                code.if_acmpne(cacheMiss);
-                                code.aload(3);
-                                code.iconst_1();
-                                code.aaload();
+                                emitEntryLookup(code, CD_COMP, opsSlot, entrySlot, cacheMiss);
                                 code.checkcast(CD_FUNCTION_ARR);
-                                code.astore(4);
+                                code.astore(compiledSlot);
                                 code.goto_(haveCompiled);
 
-                                // else { compiled = new Function[this.functions.length]; this.fastdfu$entry = new Object[]{ops, compiled}; }
                                 code.labelBinding(cacheMiss);
                                 code.aload(0);
                                 code.getfield(CD_COMP, "functions", CD_POINT_FREE_ARR);
                                 code.arraylength();
                                 code.anewarray(CD_FUNCTION);
-                                code.astore(4);
-                                code.aload(0);
-                                code.iconst_2();
-                                code.anewarray(CD_OBJECT);
-                                code.dup();
-                                code.iconst_0();
-                                code.aload(1);
-                                code.aastore();
-                                code.dup();
-                                code.iconst_1();
-                                code.aload(4);
-                                code.aastore();
-                                code.putfield(CD_COMP, ENTRY_FIELD, CD_OBJECT_ARR);
+                                code.astore(compiledSlot);
+                                emitEntryStore(code, CD_COMP, opsSlot, compiledSlot);
 
                                 code.labelBinding(haveCompiled);
-                                // Object cur = input;
-                                code.aload(2);
-                                code.astore(5);
-                                // int i = compiled.length - 1;
-                                code.aload(4);
+                                code.aload(inputSlot);
+                                code.astore(curSlot);
+                                code.aload(compiledSlot);
                                 code.arraylength();
                                 code.iconst_1();
                                 code.isub();
-                                code.istore(6);
+                                code.istore(idxSlot);
 
                                 code.labelBinding(loopStart);
-                                code.iload(6);
+                                code.iload(idxSlot);
                                 code.iflt(loopDone);
 
-                                // Function fn = compiled[i];
-                                code.aload(4);
-                                code.iload(6);
+                                code.aload(compiledSlot);
+                                code.iload(idxSlot);
                                 code.aaload();
-                                code.astore(7);
-                                code.aload(7);
+                                code.astore(fnSlot);
+                                code.aload(fnSlot);
                                 code.ifnonnull(fnReady);
 
-                                // fn = (Function) this.functions[i].evalCached().apply(ops);
                                 code.aload(0);
                                 code.getfield(CD_COMP, "functions", CD_POINT_FREE_ARR);
-                                code.iload(6);
+                                code.iload(idxSlot);
                                 code.aaload();
                                 code.invokevirtual(CD_POINT_FREE, "evalCached", MethodTypeDesc.of(CD_FUNCTION));
-                                code.aload(1);
+                                code.aload(opsSlot);
                                 code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
                                 code.checkcast(CD_FUNCTION);
-                                code.astore(7);
-                                // compiled[i] = fn;
-                                code.aload(4);
-                                code.iload(6);
-                                code.aload(7);
+                                code.astore(fnSlot);
+                                code.aload(compiledSlot);
+                                code.iload(idxSlot);
+                                code.aload(fnSlot);
                                 code.aastore();
 
                                 code.labelBinding(fnReady);
-                                // cur = fn.apply(cur);
-                                code.aload(7);
-                                code.aload(5);
+                                code.aload(fnSlot);
+                                code.aload(curSlot);
                                 code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
-                                code.astore(5);
-                                code.iinc(6, -1);
+                                code.astore(curSlot);
+                                code.iinc(idxSlot, -1);
                                 code.goto_(loopStart);
 
                                 code.labelBinding(loopDone);
-                                code.aload(5);
+                                code.aload(curSlot);
                                 code.areturn();
                             });
                 }));
@@ -460,37 +404,24 @@ public final class DfuPatchAgent {
         ClassFile cf = ClassFile.of();
         ClassModel model = cf.parse(classBytes);
 
+        MethodTypeDesc applyEval0Desc = MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS);
         ClassTransform applyTransform = ClassTransform.dropping(
-                ce -> ce instanceof MethodModel mm && mm.methodName().stringValue().equals("lambda$eval$0"))
+                ce -> isMethod(ce, "lambda$eval$0", applyEval0Desc))
                 .andThen(ClassTransform.endHandler(cb -> {
-                    cb.withField(
-                            ENTRY_FIELD,
-                            CD_OBJECT_ARR,
-                            ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
+                    addEntryField(cb);
 
                     // private Object lambda$eval$0(DynamicOps ops)
                     cb.withMethodBody(
                             "lambda$eval$0",
-                            MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS),
+                            applyEval0Desc,
                             ClassFile.ACC_PRIVATE,
                             code -> {
+                                final int opsSlot = 1;
+                                final int entrySlot = 2;
+                                final int resSlot = 3;
                                 Label cacheMiss = code.newLabel();
 
-                                // Object[] entry = this.fastdfu$entry;
-                                // if (entry != null && entry[0] == ops) return entry[1];
-                                code.aload(0);
-                                code.getfield(CD_APPLY, ENTRY_FIELD, CD_OBJECT_ARR);
-                                code.astore(2);
-                                code.aload(2);
-                                code.ifnull(cacheMiss);
-                                code.aload(2);
-                                code.iconst_0();
-                                code.aaload();
-                                code.aload(1);
-                                code.if_acmpne(cacheMiss);
-                                code.aload(2);
-                                code.iconst_1();
-                                code.aaload();
+                                emitEntryLookup(code, CD_APPLY, opsSlot, entrySlot, cacheMiss);
                                 code.areturn();
 
                                 code.labelBinding(cacheMiss);
@@ -498,35 +429,73 @@ public final class DfuPatchAgent {
                                 code.aload(0);
                                 code.getfield(CD_APPLY, "func", CD_POINT_FREE);
                                 code.invokevirtual(CD_POINT_FREE, "evalCached", MethodTypeDesc.of(CD_FUNCTION));
-                                code.aload(1);
+                                code.aload(opsSlot);
                                 code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
                                 code.checkcast(CD_FUNCTION);
                                 code.aload(0);
                                 code.getfield(CD_APPLY, "arg", CD_POINT_FREE);
                                 code.invokevirtual(CD_POINT_FREE, "evalCached", MethodTypeDesc.of(CD_FUNCTION));
-                                code.aload(1);
+                                code.aload(opsSlot);
                                 code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
                                 code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
-                                code.astore(3);
+                                code.astore(resSlot);
 
-                                // this.fastdfu$entry = new Object[] { ops, res };
-                                code.aload(0);
-                                code.iconst_2();
-                                code.anewarray(CD_OBJECT);
-                                code.dup();
-                                code.iconst_0();
-                                code.aload(1);
-                                code.aastore();
-                                code.dup();
-                                code.iconst_1();
-                                code.aload(3);
-                                code.aastore();
-                                code.putfield(CD_APPLY, ENTRY_FIELD, CD_OBJECT_ARR);
-
-                                code.aload(3);
+                                emitEntryStore(code, CD_APPLY, opsSlot, resSlot);
+                                code.aload(resSlot);
                                 code.areturn();
                             });
                 }));
         return cf.transformClass(model, applyTransform);
+    }
+
+    private static boolean isMethod(Object element, String name, MethodTypeDesc desc) {
+        return element instanceof MethodModel mm
+                && mm.methodName().stringValue().equals(name)
+                && mm.methodType().stringValue().equals(desc.descriptorString());
+    }
+
+    private static void addEntryField(ClassBuilder cb) {
+        cb.withField(
+                ENTRY_FIELD,
+                CD_OBJECT_ARR,
+                ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
+    }
+
+    /**
+     * Emits {@code Object[] entry = this.fastdfu$entry; if (entry == null || entry[0] != ops) goto miss; load entry[1];}.
+     */
+    private static void emitEntryLookup(
+            CodeBuilder code, ClassDesc owner, int opsSlot, int entrySlot, Label missLabel) {
+        code.aload(0);
+        code.getfield(owner, ENTRY_FIELD, CD_OBJECT_ARR);
+        code.astore(entrySlot);
+        code.aload(entrySlot);
+        code.ifnull(missLabel);
+        code.aload(entrySlot);
+        code.iconst_0();
+        code.aaload();
+        code.aload(opsSlot);
+        code.if_acmpne(missLabel);
+        code.aload(entrySlot);
+        code.iconst_1();
+        code.aaload();
+    }
+
+    /**
+     * Emits {@code this.fastdfu$entry = new Object[] { ops, value };}.
+     */
+    private static void emitEntryStore(CodeBuilder code, ClassDesc owner, int opsSlot, int valueSlot) {
+        code.aload(0);
+        code.iconst_2();
+        code.anewarray(CD_OBJECT);
+        code.dup();
+        code.iconst_0();
+        code.aload(opsSlot);
+        code.aastore();
+        code.dup();
+        code.iconst_1();
+        code.aload(valueSlot);
+        code.aastore();
+        code.putfield(owner, ENTRY_FIELD, CD_OBJECT_ARR);
     }
 }

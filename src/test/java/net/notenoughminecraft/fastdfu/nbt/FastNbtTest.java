@@ -14,11 +14,9 @@ import net.minecraft.nbt.IntArrayTag;
 import net.minecraft.nbt.IntTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.LongArrayTag;
-import net.minecraft.nbt.LongTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
-import net.minecraft.nbt.ShortTag;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 
@@ -495,6 +493,21 @@ public final class FastNbtTest {
         }
         check(threwOverflow, "IntArray overflow count throws IOException");
 
+        // Regression: truncated TAG_List with huge count must fail bounds check before allocating FastTag[].
+        byte[] hugeList = {
+                FastTag.TAG_COMPOUND, 0, 0,
+                FastTag.TAG_LIST, 0, 1, 'l',
+                FastTag.TAG_COMPOUND, 0x05, (byte) 0xF5, (byte) 0xE1, 0x00, // 100,000,000
+                FastTag.TAG_END
+        };
+        boolean threwHugeList = false;
+        try {
+            FastNbtIo.read(hugeList, 0, hugeList.length);
+        } catch (IOException e) {
+            threwHugeList = true;
+        }
+        check(threwHugeList, "Truncated huge ListTag count throws IOException without OOM");
+
         // Invalid root tag type must throw IOException.
         byte[] nonCompoundRoot = {FastTag.TAG_INT, 0, 0, 0, 0, 0, 1};
         boolean threwRoot = false;
@@ -727,7 +740,6 @@ public final class FastNbtTest {
         checkEq(10, ((FastCompoundTag) built).getInt("x", -1), "mapBuilder x");
         checkEq("hi", ((FastCompoundTag) built).getString("y"), "mapBuilder y");
 
-        // Suppress unused warning for List import check.
         check(fo.mergeToList(fo.empty(), List.of(FastIntTag.valueOf(1), FastIntTag.valueOf(2)))
                 .result().orElseThrow() instanceof FastListTag fl && fl.size() == 2, "mergeToList(empty, List)");
     }

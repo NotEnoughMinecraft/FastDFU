@@ -12,7 +12,7 @@ public final class RawDataVersionPatcher {
     public static final int INVALID = Integer.MIN_VALUE + 1;
 
     private static final byte[] DATA_VERSION_KEY = "DataVersion".getBytes(StandardCharsets.UTF_8);
-    private static final int MAX_SKIP_DEPTH = 512;
+    private static final int MAX_SKIP_DEPTH = FastNbtIo.DEFAULT_MAX_DEPTH;
 
     private RawDataVersionPatcher() {}
 

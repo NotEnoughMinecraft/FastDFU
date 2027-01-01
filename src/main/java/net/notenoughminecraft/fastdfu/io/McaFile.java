@@ -3,10 +3,8 @@ package net.notenoughminecraft.fastdfu.io;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -14,7 +12,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -34,8 +31,6 @@ public final class McaFile {
     private static final int EXTERNAL_FLAG = 0x80;
 
     private static final Pattern REGION_FILE_PATTERN = Pattern.compile("^r\\.(-?[0-9]+)\\.(-?[0-9]+)\\.mca$");
-    private static final AtomicLong TEMP_SEQ = new AtomicLong();
-    private static final long PID = ProcessHandle.current().pid();
     private static final byte[] ZERO_SECTOR = new byte[SECTOR_BYTES];
 
     private final int rx;
@@ -339,7 +334,7 @@ public final class McaFile {
         }
 
         // Write complete .mca atomically via sibling temp file + move (zero DSYNC).
-        Path tmpMca = siblingTempPath(absPath);
+        Path tmpMca = AtomicFiles.siblingTempPath(absPath);
         boolean moved = false;
         try {
             if (totalBytesLong <= IN_MEMORY_WRITE_LIMIT_BYTES) {
@@ -367,7 +362,7 @@ public final class McaFile {
             } else {
                 writeStreaming(tmpMca, offsets, timestamps, byIndex);
             }
-            moveReplace(tmpMca, absPath);
+            AtomicFiles.move(tmpMca, absPath, true);
             moved = true;
         } finally {
             if (!moved) {
@@ -474,20 +469,7 @@ public final class McaFile {
     }
 
     private static void writeAtomic(Path target, byte[] data, int offset, int length) throws IOException {
-        Path tmp = siblingTempPath(target);
-        boolean moved = false;
-        try {
-            writeFullyToFile(tmp, data, offset, length);
-            moveReplace(tmp, target);
-            moved = true;
-        } finally {
-            if (!moved) {
-                try {
-                    Files.deleteIfExists(tmp);
-                } catch (IOException ignored) {
-                }
-            }
-        }
+        AtomicFiles.writeAtomic(target, data, offset, length);
     }
 
     private static void writeFullyToFile(Path path, byte[] data, int offset, int length) throws IOException {
@@ -499,20 +481,6 @@ public final class McaFile {
                 writeAll(ch, ByteBuffer.wrap(data, offset, length));
             }
         }
-    }
-
-    private static void moveReplace(Path source, Path target) throws IOException {
-        try {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
-        }
-    }
-
-    private static Path siblingTempPath(Path target) {
-        String name = "." + target.getFileName() + "." + PID + "." + Thread.currentThread().threadId()
-                + "." + TEMP_SEQ.incrementAndGet() + ".tmp";
-        return target.resolveSibling(name);
     }
 
     private static Path externalChunkPath(Path dir, int chunkX, int chunkZ) {

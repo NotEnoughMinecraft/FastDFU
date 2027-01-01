@@ -1,12 +1,9 @@
 package net.notenoughminecraft.fastdfu.fastpath;
 
-import java.net.URI;
-import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -29,7 +26,7 @@ import net.notenoughminecraft.fastdfu.nbt.FastTag;
  *
  * <p>Performs a zero-copy pre-scan before mutating anything. If a chunk contains a rare complex
  * construct (e.g., {@code trial_spawner} with both {@code normal_config} and {@code ominous_config},
- * non-trivial JSON text components, legacy non-{@code show_text} {@code hoverEvent.value},
+ * non-trivial JSON text or non-string compound/list text components,
  * {@code white_banner} / {@code banner} with {@code minecraft:item_name}, or post-{@code 3839}
  * unknown entity/block-entity IDs), returns {@code null} leaving the input tag unmutated so the
  * caller falls back cleanly to exact DFU.
@@ -61,7 +58,6 @@ public final class FastPath1_20_6 {
     private static final FastStringTag TAG_DEFAULT_LOCATOR_STYLE = FastStringTag.valueOf("minecraft:default");
     private static final FastStringTag TAG_IRON_CHAIN = FastStringTag.valueOf("minecraft:iron_chain");
     private static final FastStringTag TAG_TRIDENT = FastStringTag.valueOf("trident");
-    private static final FastStringTag TAG_SHOW_TEXT = FastStringTag.valueOf("show_text");
     private static final FastStringTag TAG_COPPER_UNAFFECTED = FastStringTag.valueOf("unaffected");
     private static final FastStringTag TAG_COPPER_EXPOSED = FastStringTag.valueOf("exposed");
     private static final FastStringTag TAG_COPPER_WEATHERED = FastStringTag.valueOf("weathered");
@@ -523,14 +519,6 @@ public final class FastPath1_20_6 {
     }
 
     private static boolean scanDataComponents(FastCompoundTag comps) {
-        // Bail out if unnamespaced keys would behave differently across 40640/40680/41760/43070/40590.
-        if (comps.containsKey("minecraft:lock") && !(comps.get("minecraft:lock") instanceof FastStringTag)
-                && !(comps.get("minecraft:lock") instanceof FastCompoundTag)) {
-            return true; // lock fix handles non-string cleanly (removes it)
-        }
-        if (comps.containsKey("minecraft:painting/variant")) {
-            return true;
-        }
         // Check nested text/item/entity components.
         if (!scanBees(comps.getList("minecraft:bees"))) {
             return false;
@@ -1051,30 +1039,19 @@ public final class FastPath1_20_6 {
             String idByName = name != null ? MODIFIER_NAME_MAP.get(name) : null;
 
             if (idByUuid != null) {
-                m.putString("id", idByUuid);
-                m.remove("uuid");
-                m.remove("name");
-                dedup.put(idByUuid, m);
+                putDedupModifier(dedup, idByUuid, m);
             } else if (idByName != null) {
                 FastCompoundTag existing = dedup.get(idByName);
                 if (existing == null) {
-                    m.putString("id", idByName);
-                    m.remove("uuid");
-                    m.remove("name");
-                    dedup.put(idByName, m);
+                    putDedupModifier(dedup, idByName, m);
                 } else {
                     double prev = existing.getDouble("amount", 0.0);
                     double cur = m.getDouble("amount", 0.0);
                     existing.putDouble("amount", prev + cur);
                 }
             } else {
-                String fallback = uuid != null
-                        ? "minecraft:" + uuid.toString().toLowerCase(Locale.ROOT)
-                        : "minecraft:unknown";
-                m.putString("id", fallback);
-                m.remove("uuid");
-                m.remove("name");
-                dedup.put(fallback, m);
+                String fallback = uuid != null ? "minecraft:" + uuid : "minecraft:unknown";
+                putDedupModifier(dedup, fallback, m);
             }
         }
         FastListTag out = new FastListTag(dedup.size(), dedup.isEmpty() ? FastTag.TAG_END : FastTag.TAG_COMPOUND);
@@ -1084,18 +1061,29 @@ public final class FastPath1_20_6 {
         return out;
     }
 
+    private static void putDedupModifier(Map<String, FastCompoundTag> dedup, String id, FastCompoundTag m) {
+        m.putString("id", id);
+        m.remove("uuid");
+        m.remove("name");
+        dedup.put(id, m);
+    }
+
     private static void fixAttributePrefixes(FastListTag attrs) {
-        if (attrs == null || attrs.isEmpty()) {
+        fixAttributePrefixes(attrs, "id");
+    }
+
+    private static void fixAttributePrefixes(FastListTag entries, String fieldKey) {
+        if (entries == null || entries.isEmpty()) {
             return;
         }
-        int n = attrs.size();
+        int n = entries.size();
         for (int i = 0; i < n; i++) {
-            if (attrs.get(i) instanceof FastCompoundTag attr) {
-                String raw = attr.getString("id");
+            if (entries.get(i) instanceof FastCompoundTag entry) {
+                String raw = entry.getString(fieldKey);
                 if (raw != null) {
                     String fixed = stripAttributePrefix(raw);
                     if (!fixed.equals(raw)) {
-                        attr.putString("id", fixed);
+                        entry.putString(fieldKey, fixed);
                     }
                 }
             }
@@ -1542,24 +1530,14 @@ public final class FastPath1_20_6 {
 
         // 40550 AttributeIdPrefixFix (oldDataComponentFormat = true -> modifiers[].type).
         if (attrModsComp != null && attrModsComp.get("modifiers") instanceof FastListTag mods) {
-            for (int i = 0; i < mods.size(); i++) {
-                if (mods.get(i) instanceof FastCompoundTag m) {
-                    String raw = m.getString("type");
-                    if (raw != null) {
-                        String fixed = stripAttributePrefix(raw);
-                        if (!fixed.equals(raw)) {
-                            m.putString("type", fixed);
-                        }
-                    }
-                }
-            }
+            fixAttributePrefixes(mods, "type");
         }
 
         // 40590 FoodToConsumableFix.
-        FastCompoundTag food = comps.getCompound("minecraft:food");
-        if (food != null) {
-            float eatSecs = food.getFloat("eat_seconds", 1.6f);
-            FastListTag srcEffects = food.getList("effects");
+        boolean movedUseRemainder = false;
+        if (foodPre != null) {
+            float eatSecs = foodPre.getFloat("eat_seconds", 1.6f);
+            FastListTag srcEffects = foodPre.getList("effects");
             FastListTag mappedEffects;
             if (srcEffects != null && !srcEffects.isEmpty()) {
                 mappedEffects = new FastListTag(srcEffects.size(), FastTag.TAG_COMPOUND);
@@ -1582,11 +1560,12 @@ public final class FastPath1_20_6 {
             } else {
                 mappedEffects = new FastListTag(FastTag.TAG_END);
             }
-            FastTag convertsTo = food.remove("using_converts_to");
-            food.remove("eat_seconds");
-            food.remove("effects");
+            FastTag convertsTo = foodPre.remove("using_converts_to");
+            foodPre.remove("eat_seconds");
+            foodPre.remove("effects");
             if (convertsTo != null) {
                 comps.put("minecraft:use_remainder", convertsTo);
+                movedUseRemainder = true;
             }
             FastCompoundTag consumable = new FastCompoundTag(2);
             consumable.putFloat("consume_seconds", eatSecs);
@@ -1627,8 +1606,7 @@ public final class FastPath1_20_6 {
             comps.put("minecraft:custom_model_data", outCmd);
         }
 
-        // 41760 InvalidLockComponentFix.
-        renameComponentIdNegatedOrHidden(comps, "minecraft:lock", "minecraft:lock");
+        // 41760 InvalidLockComponentFix (40680 already namespaced all ! keys and hidden_components).
         FastTag lockAfter = comps.get("minecraft:lock");
         if (lockAfter != null && isBrokenLock41760(lockAfter)) {
             comps.remove("minecraft:lock");
@@ -1688,7 +1666,9 @@ public final class FastPath1_20_6 {
         if (ed != null) {
             upgradeEntityTree(ed);
         }
-        upgradeItemField(comps, "minecraft:use_remainder");
+        if (!movedUseRemainder) {
+            upgradeItemField(comps, "minecraft:use_remainder");
+        }
     }
 
     private static void renameComponentIdNegatedOrHidden(
@@ -1940,9 +1920,7 @@ public final class FastPath1_20_6 {
             return;
         }
         FastTag variant = ed.remove("variant");
-        FastCompoundTag remaining = ed.copy();
-        remaining.remove("id");
-        if (remaining.isEmpty()) {
+        if (ed.size() == 1) {
             comps.remove("minecraft:entity_data");
         }
         if (variant != null) {
@@ -2012,156 +1990,8 @@ public final class FastPath1_20_6 {
             }
             return s;
         }
-        if (tag instanceof FastListTag list) {
-            upgradeTextList(list);
-            return list;
-        }
-        if (!(tag instanceof FastCompoundTag c)) {
-            return tag;
-        }
-
-        // Note: vanilla 26.4.1 TextComponentStringifiedFlagsFix does not convert stringified flags
-        // on sign, CustomName, or text_display compounds in practice (verified via Probe1206b).
-
-        // 42910 LegacyHoverEventFix + 42920 TextComponentHoverAndClickEventFix.
-        FastTag rawHover = c.remove("hoverEvent");
-        if (rawHover instanceof FastCompoundTag hover) {
-            String action = hover.getString("action");
-            if (action == null) {
-                action = "";
-            }
-            if ("show_text".equals(action)) {
-                // 42910: rename value -> contents if value present.
-                renameField(hover, "value", "contents");
-                // 42920: rename contents -> value.
-                renameField(hover, "contents", "value");
-                upgradeTextField(hover, "value");
-            } else if ("show_item".equals(action)) {
-                FastCompoundTag contents = hover.remove("contents") instanceof FastCompoundTag cc ? cc : null;
-                if (contents != null) {
-                    copyField(contents, "id", hover);
-                    copyField(contents, "count", hover);
-                    copyField(contents, "components", hover);
-                }
-                upgradeItemStack(hover);
-            } else if ("show_entity".equals(action)) {
-                FastCompoundTag contents = hover.remove("contents") instanceof FastCompoundTag cc ? cc : null;
-                if (contents != null) {
-                    copyField(contents, "id", hover);
-                    copyField(contents, "type", hover);
-                    copyField(contents, "name", hover);
-                }
-                renameField(hover, "id", "uuid");
-                renameField(hover, "type", "id");
-                upgradeTextField(hover, "name");
-            }
-            c.put("hover_event", hover);
-        } else if (rawHover != null) {
-            c.put("hover_event", rawHover);
-        } else if (c.get("hover_event") instanceof FastCompoundTag modernHover) {
-            String action = modernHover.getString("action");
-            if ("show_text".equals(action)) {
-                upgradeTextField(modernHover, "value");
-            } else if ("show_item".equals(action)) {
-                upgradeItemStack(modernHover);
-            } else if ("show_entity".equals(action)) {
-                upgradeTextField(modernHover, "name");
-            }
-        }
-
-        FastTag rawClick = c.remove("clickEvent");
-        if (rawClick instanceof FastCompoundTag click) {
-            FastCompoundTag fixedClick = fixClickEvent42920(click);
-            if (fixedClick != null) {
-                c.put("click_event", fixedClick);
-            }
-        } else if (rawClick != null) {
-            c.put("click_event", rawClick);
-        }
-
-        upgradeTextList(c.getList("extra"));
-        upgradeTextField(c, "separator");
-        return c;
-    }
-
-    private static FastCompoundTag fixClickEvent42920(FastCompoundTag click) {
-        String action = click.getString("action");
-        if (action == null) {
-            action = "";
-        }
-        String value = click.getString("value");
-        if (value == null) {
-            value = "";
-        }
-        return switch (action) {
-            case "open_url" -> {
-                if (!validateUri(value)) {
-                    yield null;
-                }
-                renameField(click, "value", "url");
-                yield click;
-            }
-            case "open_file" -> {
-                renameField(click, "value", "path");
-                yield click;
-            }
-            case "run_command", "suggest_command" -> {
-                if (!validateChat(value)) {
-                    yield null;
-                }
-                renameField(click, "value", "command");
-                yield click;
-            }
-            case "change_page" -> {
-                FastTag rawVal = click.get("value");
-                Integer page = parseOldPage(rawVal);
-                if (page == null) {
-                    yield null;
-                }
-                click.remove("value");
-                click.putInt("page", Math.max(1, page));
-                yield click;
-            }
-            default -> click;
-        };
-    }
-
-    private static Integer parseOldPage(FastTag rawVal) {
-        if (rawVal instanceof FastNumericTag n) {
-            return n.intValue();
-        }
-        if (rawVal instanceof FastStringTag s) {
-            try {
-                return Integer.parseInt(s.value());
-            } catch (NumberFormatException ignored) {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    private static boolean validateUri(String value) {
-        try {
-            String scheme = new URI(value).getScheme();
-            if (scheme == null) {
-                return false;
-            }
-            String lower = scheme.toLowerCase(Locale.ROOT);
-            return "http".equals(lower) || "https".equals(lower);
-        } catch (URISyntaxException e) {
-            return false;
-        }
-    }
-
-    private static boolean validateChat(String value) {
-        int n = value.length();
-        for (int i = 0; i < n; i++) {
-            char ch = value.charAt(i);
-            if (ch == 167 || ch < 32 || ch == 127) {
-                return false;
-            }
-        }
-        return true;
+        // scanTextComponent rejects non-string text components, so this fallback is never reached on scanned input.
+        return tag;
     }
 
     // -------------------------------------------------------------------------
@@ -2252,30 +2082,10 @@ public final class FastPath1_20_6 {
     }
 
     private static void renameField(FastCompoundTag tag, String oldKey, String newKey) {
-        FastTag val = tag.remove(oldKey);
-        if (val != null) {
-            tag.put(newKey, val);
-        }
-    }
-
-    private static void copyField(FastCompoundTag src, String key, FastCompoundTag dst) {
-        FastTag val = src.get(key);
-        if (val != null) {
-            dst.put(key, val);
-        }
+        FastPathCommon.renameField(tag, oldKey, newKey);
     }
 
     private static String ensureNamespaced(String input) {
-        if ("DUMMY".equals(input)) {
-            return input;
-        }
-        int colon = input.indexOf(':');
-        if (colon == 0) {
-            return "minecraft" + input;
-        }
-        if (colon > 0) {
-            return input;
-        }
-        return "minecraft:" + input;
+        return FastPathCommon.ensureNamespaced(input);
     }
 }

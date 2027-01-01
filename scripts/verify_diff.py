@@ -23,14 +23,13 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, field
 import fnmatch
-import gzip
 import json
 import os
 from pathlib import Path
 import re
 import struct
 import sys
-from typing import Any, BinaryIO, Optional
+from typing import Any, Optional
 import zlib
 
 
@@ -487,8 +486,8 @@ def parse_nbt(buf: bytes, allow_trailing: bool = True) -> NbtDocument:
         raise NbtParseError(f"unsupported tag type {tt} at {p}")
 
     # Stack entries:
-    # ("compound", target_dict, parent_key_or_None)
-    # ("list", elem_type, remaining, target_list, parent_key_or_None)
+    # ("compound", target_dict)
+    # ("list", elem_type, remaining, target_list)
     root_val: Any = None
     stack: list[Any] = []
 
@@ -816,7 +815,10 @@ def read_region_file(path: Path) -> tuple[dict[int, ChunkSlot], list[Path], list
 
     Returns (slots_by_index, referenced_mcc_paths, warnings).
     """
-    data = path.read_bytes()
+    return _parse_region_bytes(path, path.read_bytes())
+
+
+def _parse_region_bytes(path: Path, data: bytes) -> tuple[dict[int, ChunkSlot], list[Path], list[str]]:
     slots: dict[int, ChunkSlot] = {}
     referenced_mcc: list[Path] = []
     warnings: list[str] = []
@@ -942,7 +944,11 @@ def decode_dat_file(path: Path) -> tuple[str, bytes, bytes]:
 
     Returns (wrapper_kind, nbt_bytes, trailing_wrapper_bytes).
     """
-    raw = path.read_bytes()
+    return decode_dat_bytes(path.read_bytes())
+
+
+def decode_dat_bytes(raw: bytes) -> tuple[str, bytes, bytes]:
+    """Decode raw .dat/.dat_old/.nbt bytes, detecting gzip vs raw NBT."""
     if len(raw) >= 2 and raw[0] == 0x1F and raw[1] == 0x8B:
         dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
         out = dec.decompress(raw) + dec.flush()
@@ -1073,8 +1079,10 @@ def _compare_region_files(
     max_diffs_per_file: int,
 ) -> tuple[set[Path], set[Path]]:
     report.files_compared += 1
-    slots_a, mcc_a, warn_a = read_region_file(path_a)
-    slots_b, mcc_b, warn_b = read_region_file(path_b)
+    data_a = path_a.read_bytes()
+    data_b = path_b.read_bytes()
+    slots_a, mcc_a, warn_a = _parse_region_bytes(path_a, data_a)
+    slots_b, mcc_b, warn_b = _parse_region_bytes(path_b, data_b)
     for w in warn_a:
         report.warnings.append(f"A:{rel}: {w}")
     for w in warn_b:
@@ -1088,9 +1096,14 @@ def _compare_region_files(
     file_errors: list[str] = []
     file_has_semantic_diff = False
 
-    # Fast check: if raw files are identical AND no external .mcc files referenced,
+    # Fast check: if raw files are identical, no external .mcc files referenced, and no slot errors,
     # both regions are guaranteed 100% identical byte-for-byte.
-    if not ref_a and not ref_b and path_a.read_bytes() == path_b.read_bytes():
+    if (
+        not ref_a
+        and not ref_b
+        and data_a == data_b
+        and not any(s.error for s in slots_a.values())
+    ):
         report.files_identical_bytes += 1
         report.files_semantic_match += 1
         present_cnt = sum(1 for s in slots_a.values() if s.present)
@@ -1179,16 +1192,13 @@ def _compare_region_files(
             continue
 
         if opaque_a or opaque_b:
-            if sa.comp_id == sb.comp_id and sa.payload == sb.payload:
-                report.chunks_semantic_match += 1
-            else:
-                report.chunks_mismatched += 1
-                file_has_semantic_diff = True
-                if len(file_diffs) < max_diffs_per_file:
-                    file_diffs.append(
-                        f"{loc_tag}: opaque codec mismatch "
-                        f"({_comp_label(sa.comp_id, sa.external)} vs {_comp_label(sb.comp_id, sb.external)})"
-                    )
+            report.chunks_mismatched += 1
+            file_has_semantic_diff = True
+            if len(file_diffs) < max_diffs_per_file:
+                file_diffs.append(
+                    f"{loc_tag}: opaque codec mismatch "
+                    f"({_comp_label(sa.comp_id, sa.external)} vs {_comp_label(sb.comp_id, sb.external)})"
+                )
             continue
 
         if raw_a == raw_b and trail_a == trail_b:
@@ -1254,12 +1264,12 @@ def _compare_dat_files(
         return
 
     try:
-        wrap_a, nbt_a, trail_a = decode_dat_file(path_a)
+        wrap_a, nbt_a, trail_a = decode_dat_bytes(raw_file_a)
     except Exception as exc:
         report.files_errors.append({"file": rel, "errors": [f"decode error in A: {exc}"]})
         return
     try:
-        wrap_b, nbt_b, trail_b = decode_dat_file(path_b)
+        wrap_b, nbt_b, trail_b = decode_dat_bytes(raw_file_b)
     except Exception as exc:
         report.files_errors.append({"file": rel, "errors": [f"decode error in B: {exc}"]})
         return
@@ -1365,7 +1375,12 @@ def compare_paths(
     max_diffs_per_file: int = 10,
 ) -> DiffReport:
     ignore_globs = ignore_paths or []
-    ignore_nbt_patterns = [re.compile(p) for p in (ignore_nbt_paths or [])]
+    ignore_nbt_patterns: list[re.Pattern[str]] = []
+    for p in ignore_nbt_paths or []:
+        try:
+            ignore_nbt_patterns.append(re.compile(p))
+        except re.error as exc:
+            raise ValueError(f"Invalid --ignore-nbt-path regex {p!r}: {exc}") from exc
 
     if path_a.is_file() and path_b.is_file():
         report = DiffReport("file", str(path_a), str(path_b), max_diffs=max_diffs)
@@ -1410,7 +1425,6 @@ def compare_paths(
             # Skip .mcc files already compared through their owning .mca slot.
             if files_a[rel] in referenced_mcc_a and files_b[rel] in referenced_mcc_b:
                 continue
-            # Also skip if both sides compare via an .mca that already reported missing/extra.
             _compare_raw_files(rel, files_a[rel], files_b[rel], report)
         elif kind == "nbt":
             _compare_dat_files(
@@ -1510,7 +1524,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--ignore-nbt-path",
         action="append",
         default=[],
-        help="Regex matching NBT paths like '$.Data.Time' to ignore (repeatable)",
+        help="Regex matching NBT paths like '$.Data.Time' or special targets ($root.__name__, $trailing, $codec_trailing) (repeatable)",
     )
     parser.add_argument("--max-diffs", type=int, default=50, help="Max top-level diffs to print")
     parser.add_argument(

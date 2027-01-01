@@ -348,7 +348,7 @@ class VerifyDiffTests(unittest.TestCase):
             self.assertEqual(rep.files_missing_in_b, [])
 
     def test_lz4_overlapping_offset_non_one(self):
-        # Literal "XYZ" (3), match offset=3, match_len=10 (6+4) => "XYZXYZXYZXYZ X" (len 13)
+        # Literal "XYZ" (3), match offset=3, match_len=10 (6+4) => "XYZXYZXYZXYZX" (len 13)
         src = bytes([(3 << 4) | 6, *b"XYZ", 3, 0])
         self.assertEqual(vd.decompress_lz4_block(src, 13), b"XYZXYZXYZXYZX")
 
@@ -357,6 +357,32 @@ class VerifyDiffTests(unittest.TestCase):
         self.assertEqual(vd.xxhash32(b"", 0), 0x02CC5D05)
         self.assertEqual(vd.xxhash32(b"abc", 0), 0x32D153FF)
         self.assertEqual(vd.xxhash32(b"abcdefghijklmnopqrstuvwxyz", 0), 0x63A14D5F)
+
+    def test_invalid_ignore_nbt_regex_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root_a = Path(td) / "a"
+            root_b = Path(td) / "b"
+            root_a.mkdir()
+            root_b.mkdir()
+            with self.assertRaises(ValueError):
+                vd.compare_paths(root_a, root_b, ignore_nbt_paths=["[unclosed"])
+
+    def test_identical_corrupt_region_not_semantic_match(self):
+        with tempfile.TemporaryDirectory() as td:
+            root_a = Path(td) / "a"
+            root_b = Path(td) / "b"
+            # Construct a valid 8 KiB header pointing to offset 2 with truncated/invalid chunk length.
+            buf = bytearray(8192 + 4096)
+            struct.pack_into(">I", buf, 0, (2 << 8) | 1)
+            struct.pack_into(">I", buf, 8192, 0)  # invalid length 0
+            for root in (root_a, root_b):
+                rdir = root / "region"
+                rdir.mkdir(parents=True)
+                (rdir / "r.0.0.mca").write_bytes(buf)
+            rep = vd.compare_paths(root_a, root_b)
+            self.assertTrue(rep.has_semantic_failures())
+            self.assertEqual(rep.chunks_errors, 1)
+            self.assertEqual(rep.chunks_semantic_match, 0)
 
 
 if __name__ == "__main__":

@@ -85,12 +85,7 @@ public final class FastLongArrayTag implements FastTag {
     public long[] getAsLongArray() {
         long[] v = values;
         if (v == null) {
-            v = new long[length];
-            byte[] b = sliceBuf;
-            int p = sliceOff;
-            for (int i = 0; i < length; i++, p += 8) {
-                v[i] = (long) LONG_BE.get(b, p);
-            }
+            v = decodeFromSlice();
             this.values = v;
             this.sliceBuf = null;
             this.sliceOff = 0;
@@ -103,16 +98,17 @@ public final class FastLongArrayTag implements FastTag {
      */
     public long[] toLongArray() {
         long[] v = values;
-        if (v != null) {
-            return v.clone();
-        }
-        long[] copy = new long[length];
+        return v != null ? v.clone() : decodeFromSlice();
+    }
+
+    private long[] decodeFromSlice() {
+        long[] out = new long[length];
         byte[] b = sliceBuf;
         int p = sliceOff;
         for (int i = 0; i < length; i++, p += 8) {
-            copy[i] = (long) LONG_BE.get(b, p);
+            out[i] = (long) LONG_BE.get(b, p);
         }
-        return copy;
+        return out;
     }
 
     void writePayload(FastByteBuffer out) {

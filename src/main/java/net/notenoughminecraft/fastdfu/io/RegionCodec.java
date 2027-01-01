@@ -54,7 +54,7 @@ public final class RegionCodec {
     private static final int RETAINED_OFFHEAP_CAP_BYTES = 8 * 1024 * 1024;
     private static final int RETAINED_SCRATCH_CAP_BYTES = 8 * 1024 * 1024;
     private static final int MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
-    private static final int MAX_LIBDEFLATE_LEVEL = 12;
+    public static final int MAX_LIBDEFLATE_LEVEL = 12;
 
     private static final byte[] EMPTY_BYTES = new byte[0];
 
@@ -93,16 +93,7 @@ public final class RegionCodec {
      * @throws IOException if the version is unsupported, data is corrupt, or output exceeds safety limits
      */
     public static ByteSlice decompress(int versionId, byte[] src, int offset, int length) throws IOException {
-        Objects.requireNonNull(src, "src");
-        Objects.checkFromIndexSize(offset, length, src.length);
-
-        return switch (versionId) {
-            case VERSION_NONE -> new ByteSlice(src, offset, length);
-            case VERSION_DEFLATE -> decompressZlib(src, offset, length, false);
-            case VERSION_GZIP -> decompressGzipInternal(src, offset, length, false);
-            case VERSION_LZ4 -> decompressLz4(src, offset, length, false);
-            default -> throw new IOException("Unsupported region compression version: " + versionId);
-        };
+        return decompressInternal(versionId, src, offset, length, false);
     }
 
     /**
@@ -115,14 +106,19 @@ public final class RegionCodec {
      * @throws IOException if the version is unsupported, data is corrupt, or output exceeds safety limits
      */
     public static ByteSlice decompressScratch(int versionId, byte[] src, int offset, int length) throws IOException {
+        return decompressInternal(versionId, src, offset, length, true);
+    }
+
+    private static ByteSlice decompressInternal(
+            int versionId, byte[] src, int offset, int length, boolean scratch) throws IOException {
         Objects.requireNonNull(src, "src");
         Objects.checkFromIndexSize(offset, length, src.length);
 
         return switch (versionId) {
             case VERSION_NONE -> new ByteSlice(src, offset, length);
-            case VERSION_DEFLATE -> decompressZlib(src, offset, length, true);
-            case VERSION_GZIP -> decompressGzipInternal(src, offset, length, true);
-            case VERSION_LZ4 -> decompressLz4(src, offset, length, true);
+            case VERSION_DEFLATE -> decompressZlib(src, offset, length, scratch);
+            case VERSION_GZIP -> decompressGzipInternal(src, offset, length, scratch);
+            case VERSION_LZ4 -> decompressLz4(src, offset, length, scratch);
             default -> throw new IOException("Unsupported region compression version: " + versionId);
         };
     }
@@ -268,30 +264,7 @@ public final class RegionCodec {
     }
 
     private static ByteSlice readAllStream(java.io.InputStream in, int initialCap, boolean scratch) throws IOException {
-        if (!scratch) {
-            byte[] buf = new byte[initialCap];
-            int total = 0;
-            while (true) {
-                if (total == buf.length) {
-                    if (buf.length >= MAX_DECOMPRESSED_BYTES) {
-                        throw new IOException("Decompressed payload exceeds limit of " + MAX_DECOMPRESSED_BYTES + " bytes");
-                    }
-                    int nextCap = (int) Math.min((long) buf.length * 2L, MAX_DECOMPRESSED_BYTES);
-                    buf = Arrays.copyOf(buf, nextCap);
-                }
-                int read = in.read(buf, total, buf.length - total);
-                if (read < 0) {
-                    break;
-                }
-                total += read;
-            }
-            if (total == 0) {
-                return new ByteSlice(EMPTY_BYTES, 0, 0);
-            }
-            return new ByteSlice(total == buf.length ? buf : Arrays.copyOf(buf, total), 0, total);
-        }
-
-        byte[] buf = getScratchBuffer(initialCap);
+        byte[] buf = scratch ? getScratchBuffer(initialCap) : new byte[initialCap];
         int total = 0;
         while (true) {
             if (total == buf.length) {
@@ -300,7 +273,7 @@ public final class RegionCodec {
                 }
                 int nextCap = (int) Math.min((long) buf.length * 2L, MAX_DECOMPRESSED_BYTES);
                 buf = Arrays.copyOf(buf, nextCap);
-                if (nextCap <= RETAINED_SCRATCH_CAP_BYTES) {
+                if (scratch && nextCap <= RETAINED_SCRATCH_CAP_BYTES) {
                     SCRATCH_BUFFER.set(buf);
                 }
             }
@@ -310,7 +283,13 @@ public final class RegionCodec {
             }
             total += read;
         }
-        return new ByteSlice(buf, 0, total);
+        if (scratch) {
+            return new ByteSlice(buf, 0, total);
+        }
+        if (total == 0) {
+            return new ByteSlice(EMPTY_BYTES, 0, 0);
+        }
+        return new ByteSlice(total == buf.length ? buf : Arrays.copyOf(buf, total), 0, total);
     }
 
     private static byte[] getScratchBuffer(int minCap) {
@@ -408,7 +387,7 @@ public final class RegionCodec {
 
         NativeState() {
             Arena metaArena = Arena.ofAuto();
-            this.inBuf = metaArena.allocate(4096);
+            this.inBuf = metaArena.allocate(INITIAL_OUT_MIN_BYTES);
             this.outBuf = metaArena.allocate(INITIAL_OUT_MIN_BYTES);
             this.actualInSeg = metaArena.allocate(ValueLayout.JAVA_LONG);
             this.actualOutSeg = metaArena.allocate(ValueLayout.JAVA_LONG);
@@ -443,27 +422,29 @@ public final class RegionCodec {
         }
 
         private MemorySegment ensureInBuf(int minBytes, Arena tempArena) {
-            long needed = Math.max(MIN_OFFHEAP_BYTES, minBytes);
-            if (needed <= inBuf.byteSize()) {
-                return inBuf;
+            MemorySegment seg = ensureBuffer(inBuf, minBytes, tempArena);
+            if (seg != inBuf && seg.byteSize() <= RETAINED_OFFHEAP_CAP_BYTES) {
+                inBuf = seg;
             }
-            if (needed <= RETAINED_OFFHEAP_CAP_BYTES) {
-                long newSize = Math.min(RETAINED_OFFHEAP_CAP_BYTES, nextPowerOfTwo(needed));
-                inBuf = Arena.ofAuto().allocate(newSize);
-                return inBuf;
-            }
-            return tempArena.allocate(needed);
+            return seg;
         }
 
         private MemorySegment ensureOutBuf(int minBytes, Arena tempArena) {
+            MemorySegment seg = ensureBuffer(outBuf, minBytes, tempArena);
+            if (seg != outBuf && seg.byteSize() <= RETAINED_OFFHEAP_CAP_BYTES) {
+                outBuf = seg;
+            }
+            return seg;
+        }
+
+        private static MemorySegment ensureBuffer(MemorySegment current, int minBytes, Arena tempArena) {
             long needed = Math.max(MIN_OFFHEAP_BYTES, minBytes);
-            if (needed <= outBuf.byteSize()) {
-                return outBuf;
+            if (needed <= current.byteSize()) {
+                return current;
             }
             if (needed <= RETAINED_OFFHEAP_CAP_BYTES) {
                 long newSize = Math.min(RETAINED_OFFHEAP_CAP_BYTES, nextPowerOfTwo(needed));
-                outBuf = Arena.ofAuto().allocate(newSize);
-                return outBuf;
+                return Arena.ofAuto().allocate(newSize);
             }
             return tempArena.allocate(needed);
         }
@@ -503,14 +484,15 @@ public final class RegionCodec {
         ByteSlice decompress(boolean gzip, byte[] src, int offset, int length, boolean scratch) throws IOException {
             MemorySegment dec = getDecompressor();
             int outCap = safeInitialCap(length);
-            Arena tempArena = null;
+            Arena inArena = null;
+            Arena outArena = null;
             try {
                 MemorySegment inSeg;
                 if (length <= RETAINED_OFFHEAP_CAP_BYTES) {
                     inSeg = ensureInBuf(length, null);
                 } else {
-                    tempArena = Arena.ofConfined();
-                    inSeg = tempArena.allocate(length);
+                    inArena = Arena.ofConfined();
+                    inSeg = inArena.allocate(length);
                 }
                 MemorySegment.copy(src, offset, inSeg, ValueLayout.JAVA_BYTE, 0, length);
 
@@ -519,10 +501,11 @@ public final class RegionCodec {
                     if (outCap <= RETAINED_OFFHEAP_CAP_BYTES) {
                         outSeg = ensureOutBuf(outCap, null);
                     } else {
-                        if (tempArena == null) {
-                            tempArena = Arena.ofConfined();
+                        if (outArena != null) {
+                            outArena.close();
                         }
-                        outSeg = tempArena.allocate(outCap);
+                        outArena = Arena.ofConfined();
+                        outSeg = outArena.allocate(outCap);
                     }
                     int actualCap = (int) Math.min(outSeg.byteSize(), MAX_DECOMPRESSED_BYTES);
 
@@ -579,8 +562,11 @@ public final class RegionCodec {
                     throw new IOException("Unexpected libdeflate decompression status: " + rc);
                 }
             } finally {
-                if (tempArena != null) {
-                    tempArena.close();
+                if (outArena != null) {
+                    outArena.close();
+                }
+                if (inArena != null) {
+                    inArena.close();
                 }
             }
         }

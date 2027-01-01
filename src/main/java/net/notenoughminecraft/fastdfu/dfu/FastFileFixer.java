@@ -1,11 +1,9 @@
 package net.notenoughminecraft.fastdfu.dfu;
 
-import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.io.IOException;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.FileSystemException;
 import java.nio.file.Files;
@@ -28,6 +26,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.util.datafix.DataFixTypes;
+import net.notenoughminecraft.fastdfu.io.AtomicFiles;
 import net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11;
 import net.notenoughminecraft.fastdfu.io.McaFile;
 import net.notenoughminecraft.fastdfu.io.RegionCodec;
@@ -56,7 +55,6 @@ public final class FastFileFixer {
     public static final int LEGACY_STRUCTURE_FIX_VERSION = 1493;
     public static final int GENERATED_STRUCTURES_FIX_VERSION = 4773;
     public static final int HARDCORE_SPECTATOR_FIX_VERSION = 4899;
-    public static final int TARGET_VERSION = StandaloneDfu.TARGET_WORLD_VERSION;
 
     private static final long LEVEL_READ_MAX_BYTES = 100L * 1024L * 1024L;
     private static final int MAX_NBT_DEPTH = 512;
@@ -93,10 +91,6 @@ public final class FastFileFixer {
         return worldVersion < FILE_FIXER_INTRODUCED_VERSION ? 0 : worldVersion;
     }
 
-    public static boolean requiresFileFixing(int worldVersion) {
-        return worldVersionToFileFixerVersion(worldVersion) < HARDCORE_SPECTATOR_FIX_VERSION;
-    }
-
     /**
      * Per-chunk legacy structure payload collected during fused {@code 1493} migration.
      */
@@ -110,14 +104,6 @@ public final class FastFileFixer {
 
         public void addIndex(String id, long packedChunkPos) {
             indexes.computeIfAbsent(id, _ -> new LongLinkedOpenHashSet()).add(packedChunkPos);
-        }
-
-        public Map<String, CompoundTag> starts() {
-            return starts;
-        }
-
-        public Map<String, LongSet> indexes() {
-            return indexes;
         }
 
         /**
@@ -312,7 +298,6 @@ public final class FastFileFixer {
         }
 
         int effectiveFrom = worldVersionToFileFixerVersion(initialDataVersion);
-        boolean ranFixes = false;
 
         // Zero-DFU fast path for 1.21.11 (4671) -> 26.4.1 (5141) (avoids loading DataFixers/SharedConstants!).
         if (allowFastPath
@@ -320,8 +305,6 @@ public final class FastFileFixer {
                 && FastPath1_21_11.canHandleLevel(initialDataVersion, FILE_FIXER_INTRODUCED_VERSION)
                 && FastPath1_21_11.canHandleLevel(FILE_FIXER_INTRODUCED_VERSION, HARDCORE_SPECTATOR_FIX_VERSION)
                 && FastPath1_21_11.canHandleLevel(HARDCORE_SPECTATOR_FIX_VERSION, targetVersion)) {
-            ranFixes = true;
-
             // 1. 4772 file moves & level.dat extraction directly on FastCompoundTag.
             applyResourcePackLocationFix(worldDir);
             applyDimensionStorageFix(worldDir);
@@ -371,7 +354,7 @@ public final class FastFileFixer {
         }
 
         // Fast no-DFU generator extraction when no file fixes are needed (e.g., 26.4.1 worlds).
-        if (! (effectiveFrom < HARDCORE_SPECTATOR_FIX_VERSION && effectiveFrom < targetVersion)) {
+        if (!(effectiveFrom < HARDCORE_SPECTATOR_FIX_VERSION && effectiveFrom < targetVersion)) {
             extractDimensionGeneratorsFast(worldDir, targetVersion, dimGenerators);
             return new FileFixResult(
                     initialDataVersion,
@@ -384,77 +367,71 @@ public final class FastFileFixer {
 
         CompoundTag rawLevelData = FastNbtBridge.toVanilla(rawLevelDataFast);
 
-        if (effectiveFrom < HARDCORE_SPECTATOR_FIX_VERSION && effectiveFrom < targetVersion) {
-            ranFixes = true;
-
-            // 1. Fused 1493: LegacyStructureFileFix (must run BEFORE directory moves!)
-            if (effectiveFrom < LEGACY_STRUCTURE_FIX_VERSION) {
+        // 1. Fused 1493: LegacyStructureFileFix (must run BEFORE directory moves!)
+        if (effectiveFrom < LEGACY_STRUCTURE_FIX_VERSION) {
+            collectLegacyStructures(worldDir, rawLevelData, legacyIndex);
+            if (!legacyIndex.isEmpty()) {
                 observedVersions.add(LEGACY_STRUCTURE_FIX_VERSION);
-                collectLegacyStructures(worldDir, rawLevelData, legacyIndex);
             }
+        }
 
-            // 2. 4772: ResourcePackLocationFileFix, DimensionStorageFileFix, PlayerStorageFileFix,
-            //          LevelDatToSavedDataFileFix, RemoveObsoleteFilesFileFix
-            CompoundTag chainedLevelData = null;
-            int chainedLevelVersion = -1;
-            CompoundTag extractedWorldGenAt4772 = null;
-            if (effectiveFrom < FILE_FIXER_INTRODUCED_VERSION && targetVersion >= FILE_FIXER_INTRODUCED_VERSION) {
-                applyResourcePackLocationFix(worldDir);
-                applyDimensionStorageFix(worldDir);
-                applyPlayerStorageFix(worldDir);
-                LevelSplitResult split = applyLevelDatToSavedDataFix(worldDir, FILE_FIXER_INTRODUCED_VERSION, deflateLevel);
-                chainedLevelData = split.levelData();
-                chainedLevelVersion = split.levelData() != null ? FILE_FIXER_INTRODUCED_VERSION : -1;
-                extractedWorldGenAt4772 = split.worldGenSettingsAt4772();
-                applyRemoveObsoleteFilesFix(worldDir);
-            }
+        // 2. 4772: ResourcePackLocationFileFix, DimensionStorageFileFix, PlayerStorageFileFix,
+        //          LevelDatToSavedDataFileFix, RemoveObsoleteFilesFileFix
+        CompoundTag chainedLevelData = null;
+        int chainedLevelVersion = -1;
+        CompoundTag extractedWorldGenAt4772 = null;
+        if (effectiveFrom < FILE_FIXER_INTRODUCED_VERSION && targetVersion >= FILE_FIXER_INTRODUCED_VERSION) {
+            applyResourcePackLocationFix(worldDir);
+            applyDimensionStorageFix(worldDir);
+            applyPlayerStorageFix(worldDir);
+            LevelSplitResult split = applyLevelDatToSavedDataFix(worldDir, FILE_FIXER_INTRODUCED_VERSION, deflateLevel);
+            chainedLevelData = split.levelData();
+            chainedLevelVersion = split.levelData() != null ? FILE_FIXER_INTRODUCED_VERSION : -1;
+            extractedWorldGenAt4772 = split.worldGenSettingsAt4772();
+            applyRemoveObsoleteFilesFix(worldDir);
+        }
 
-            // 3. 4773: GeneratedStructuresRenameFileFix
-            if (effectiveFrom < GENERATED_STRUCTURES_FIX_VERSION && targetVersion >= GENERATED_STRUCTURES_FIX_VERSION) {
-                applyGeneratedStructuresRenameFix(worldDir);
-            }
+        // 3. 4773: GeneratedStructuresRenameFileFix
+        if (effectiveFrom < GENERATED_STRUCTURES_FIX_VERSION && targetVersion >= GENERATED_STRUCTURES_FIX_VERSION) {
+            applyGeneratedStructuresRenameFix(worldDir);
+        }
 
-            // 4. 4899: ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix
-            if (effectiveFrom < HARDCORE_SPECTATOR_FIX_VERSION && targetVersion >= HARDCORE_SPECTATOR_FIX_VERSION) {
-                if (chainedLevelData == null) {
-                    CompoundTag root = readCompressedTag(levelDatPath, LEVEL_READ_MAX_BYTES);
-                    CompoundTag rawData = root.getCompoundOrEmpty("Data");
-                    chainedLevelVersion = getDataVersion(rawData, -1);
-                    chainedLevelData = rawData;
-                }
-                chainedLevelData = StandaloneDfu.upgrade(
-                        DataFixTypes.LEVEL,
-                        chainedLevelData,
-                        chainedLevelVersion,
-                        HARDCORE_SPECTATOR_FIX_VERSION);
-                chainedLevelVersion = HARDCORE_SPECTATOR_FIX_VERSION;
-                applyReenableSpectatorsInHardcoreFix(worldDir, chainedLevelData, HARDCORE_SPECTATOR_FIX_VERSION, deflateLevel);
-            }
-
-            // 5. FileFixerUpper.writeUpdatedLevelData + delete level.dat_old & session.lock
+        // 4. 4899: ReenableSpectatorsGenerateChunksInHardcoreWorldsFileFix
+        if (effectiveFrom < HARDCORE_SPECTATOR_FIX_VERSION && targetVersion >= HARDCORE_SPECTATOR_FIX_VERSION) {
             if (chainedLevelData == null) {
-                writeUpdatedLevelDat(levelDatPath, targetVersion, deflateLevel, epochMillis);
-            } else {
-                writeUpdatedLevelDatFromData(levelDatPath, chainedLevelData, chainedLevelVersion, targetVersion, deflateLevel, epochMillis);
+                CompoundTag root = readCompressedTag(levelDatPath, LEVEL_READ_MAX_BYTES);
+                CompoundTag rawData = root.getCompoundOrEmpty("Data");
+                chainedLevelVersion = getDataVersion(rawData, -1);
+                chainedLevelData = rawData;
             }
-            Files.deleteIfExists(worldDir.resolve("level.dat_old"));
-            Files.deleteIfExists(worldDir.resolve("session.lock"));
+            chainedLevelData = StandaloneDfu.upgrade(
+                    DataFixTypes.LEVEL,
+                    chainedLevelData,
+                    chainedLevelVersion,
+                    HARDCORE_SPECTATOR_FIX_VERSION);
+            chainedLevelVersion = HARDCORE_SPECTATOR_FIX_VERSION;
+            applyReenableSpectatorsInHardcoreFix(worldDir, chainedLevelData, HARDCORE_SPECTATOR_FIX_VERSION, deflateLevel);
+        }
 
-            // Extract generator IDs from the already-upgraded in-memory world_gen_settings when possible.
-            if (extractedWorldGenAt4772 != null) {
-                extractDimensionGeneratorsFromData(extractedWorldGenAt4772, FILE_FIXER_INTRODUCED_VERSION, targetVersion, dimGenerators);
-            } else {
-                extractDimensionGenerators(worldDir, targetVersion, dimGenerators);
-            }
+        // 5. FileFixerUpper.writeUpdatedLevelData + delete level.dat_old & session.lock
+        if (chainedLevelData == null) {
+            writeUpdatedLevelDat(levelDatPath, targetVersion, deflateLevel, epochMillis);
         } else {
-            // Read generator type IDs from world_gen_settings.dat (in memory only, matching Main's
-            // getLevelDataAndDimensions read path).
+            writeUpdatedLevelDatFromData(levelDatPath, chainedLevelData, chainedLevelVersion, targetVersion, deflateLevel, epochMillis);
+        }
+        Files.deleteIfExists(worldDir.resolve("level.dat_old"));
+        Files.deleteIfExists(worldDir.resolve("session.lock"));
+
+        // Extract generator IDs from the already-upgraded in-memory world_gen_settings when possible.
+        if (extractedWorldGenAt4772 != null) {
+            extractDimensionGeneratorsFromData(extractedWorldGenAt4772, FILE_FIXER_INTRODUCED_VERSION, targetVersion, dimGenerators);
+        } else {
             extractDimensionGenerators(worldDir, targetVersion, dimGenerators);
         }
 
         return new FileFixResult(
                 initialDataVersion,
-                ranFixes,
+                true,
                 legacyIndex,
                 dimGenerators,
                 observedVersions,
@@ -725,25 +702,9 @@ public final class FastFileFixer {
     }
 
     static void writeCompressedFastTagAtomic(Path path, FastCompoundTag tag, int deflateLevel) throws IOException {
-        Path abs = path.toAbsolutePath();
-        Path parent = abs.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
         byte[] raw = FastNbtIo.write(tag);
         byte[] gz = RegionCodec.compressGzip(raw, deflateLevel);
-        Path tmp = Files.createTempFile(parent, ".fastdfu-", ".tmp");
-        try {
-            Files.write(tmp, gz);
-            try {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException | RuntimeException e) {
-            Files.deleteIfExists(tmp);
-            throw e;
-        }
+        AtomicFiles.writeAtomic(path, gz);
     }
 
     private static void collectLegacyStructures(
@@ -894,23 +855,9 @@ public final class FastFileFixer {
     }
 
     private static List<Path> discoverDimensionDataFolders(Path worldDir) throws IOException {
-        Path dimsRoot = worldDir.resolve("dimensions");
         List<Path> result = new ArrayList<>();
-        if (Files.isDirectory(dimsRoot)) {
-            try (Stream<Path> namespaces = Files.list(dimsRoot)) {
-                for (Path ns : namespaces.sorted().toList()) {
-                    if (!Files.isDirectory(ns)) {
-                        continue;
-                    }
-                    try (Stream<Path> names = Files.list(ns)) {
-                        for (Path name : names.sorted().toList()) {
-                            if (Files.isDirectory(name)) {
-                                result.add(name.resolve("data"));
-                            }
-                        }
-                    }
-                }
-            }
+        for (AtomicFiles.DiscoveredDimension dim : AtomicFiles.discoverDimensions(worldDir)) {
+            result.add(dim.dir().resolve("data"));
         }
         if (result.isEmpty()) {
             result.add(worldDir.resolve("dimensions/minecraft/overworld/data"));
@@ -1319,34 +1266,14 @@ public final class FastFileFixer {
     }
 
     static void writeCompressedTagAtomic(Path path, CompoundTag tag, int deflateLevel) throws IOException {
-        Path abs = path.toAbsolutePath();
-        Path parent = abs.getParent();
-        if (parent != null) {
-            Files.createDirectories(parent);
-        }
         FastCompoundTag fast = FastNbtBridge.fromVanilla(tag);
         byte[] raw = FastNbtIo.write(fast);
         byte[] gz = RegionCodec.compressGzip(raw, deflateLevel);
-        Path tmp = Files.createTempFile(parent, ".fastdfu-", ".tmp");
-        try {
-            Files.write(tmp, gz);
-            try {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (AtomicMoveNotSupportedException e) {
-                Files.move(tmp, abs, StandardCopyOption.REPLACE_EXISTING);
-            }
-        } catch (IOException | RuntimeException e) {
-            Files.deleteIfExists(tmp);
-            throw e;
-        }
+        AtomicFiles.writeAtomic(path, gz);
     }
 
     private static void moveAtomic(Path src, Path dst) throws IOException {
-        try {
-            Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE);
-        } catch (AtomicMoveNotSupportedException e) {
-            Files.move(src, dst);
-        }
+        AtomicFiles.move(src, dst, false);
     }
 
     private static int getDataVersion(CompoundTag tag, int fallback) {

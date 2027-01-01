@@ -10,7 +10,8 @@ VANILLA_EDGE_OUT="${FASTDFU_VANILLA_EDGE_OUT_DIR:-$ROOT_DIR/.local/runs/vanilla-
 OUT_ROOT="${FASTDFU_E2E_OUT_DIR:-$ROOT_DIR/.local/runs/e2e-suite}"
 JAR_PATH="$ROOT_DIR/build/fastdfu.jar"
 AOT_PATH="$ROOT_DIR/build/fastdfu.aot"
-JAVA_BIN="${JAVA_BIN:-/usr/lib/jvm/java-25-openjdk-amd64/bin/java}"
+source "$ROOT_DIR/scripts/lib/common.sh"
+JAVA_BIN="${JAVA_BIN:-$(find_java 25)}"
 THREADS=4
 DEFLATE_LEVEL=4
 FIXED_EPOCH_MS=1798790000000
@@ -30,7 +31,7 @@ vanilla 26.4.1 --forceUpgrade --recreateRegionFiles reference outputs.
 Options:
   --out DIR             Output root (default: $OUT_ROOT)
   --threads N           Worker threads (default: $THREADS)
-  --deflate-level L     Deflate level -1|1..12 (default: $DEFLATE_LEVEL)
+  --deflate-level L     Deflate level -1|0..12 (default: $DEFLATE_LEVEL)
   --no-aot              Disable -XX:AOTCache even if build/fastdfu.aot exists
   --no-agent            Disable -javaagent:build/fastdfu.jar
   --skip-edge           Skip the 10 edge-case torture saves
@@ -60,9 +61,7 @@ if [[ ! -f "$JAR_PATH" ]]; then
   exit 1
 fi
 
-SERVER_JAR="$MC_UNPACKED/META-INF/versions/26.4.1/server-26.4.1.jar"
-LIB_CP="$(find "$MC_UNPACKED/META-INF/libraries" -name '*.jar' | sort | paste -sd: -)"
-CP="${JAR_PATH}:${SERVER_JAR}:${LIB_CP}"
+CP="${JAR_PATH}:$(build_mc_cp "$MC_UNPACKED")"
 
 JVM_FLAGS=("--enable-native-access=ALL-UNNAMED" "-Dlog4j2.statusLoggerLevel=OFF")
 if [[ "$USE_AGENT" -eq 1 ]]; then
@@ -174,53 +173,12 @@ enable-query=false
 EOF
     port=$((port + 1))
     echo "[boot-$w] booting upgraded world in vanilla 26.4.1..."
-    python3 - "$ROOT_DIR/.local/mc/26.4.1/bundler-cache" "$ROOT_DIR/.local/mc/26.4.1/server.jar" "$bdir" "$w" "$JAVA_BIN" <<'PYEOF'
-import json
-from pathlib import Path
-import subprocess, sys, threading
-
-bundler, jar, bdir_s, label, java_bin = sys.argv[1:]
-bdir = Path(bdir_s)
-ready = threading.Event()
-lines = []
-with (bdir / "boot.log").open("w", encoding="utf-8", errors="replace") as lf:
-    proc = subprocess.Popen(
-        [java_bin, "-Xmx3G", f"-DbundlerRepoDir={bundler}", "-jar", jar, "--nogui", "--universe", str(bdir), "--world", "world"],
-        cwd=str(bdir),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
-    def reader():
-        assert proc.stdout is not None
-        for ln in proc.stdout:
-            lf.write(ln)
-            lf.flush()
-            lines.append(ln)
-            if "Done (" in ln and ")! For help" in ln:
-                ready.set()
-    th = threading.Thread(target=reader, daemon=True)
-    th.start()
-    ok = ready.wait(timeout=120)
-    if ok and proc.stdin is not None:
-        try:
-            proc.stdin.write("stop\n")
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-    try:
-        proc.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=10)
-    th.join(timeout=5)
-bad = [l.strip() for l in lines if any(k in l for k in ("ERROR", "Exception", "Corrupt", "Failed", "FATAL")) and "native-access" not in l and "Unsafe" not in l]
-res = {"world": label, "ok": ok, "rc": proc.returncode, "bad_lines": len(bad), "sample_bad": bad[:5]}
-(bdir / "boot.json").write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
-print(f"  boot-{label}: ok={ok} rc={proc.returncode} bad_lines={len(bad)}")
-PYEOF
+    python3 "$ROOT_DIR/scripts/mc_server_util.py" boot-check \
+      --java-bin "$JAVA_BIN" \
+      --bundler-dir "$ROOT_DIR/.local/mc/26.4.1/bundler-cache" \
+      --jar-path "$ROOT_DIR/.local/mc/26.4.1/server.jar" \
+      --boot-dir "$bdir" \
+      --label "$w"
   done
 fi
 

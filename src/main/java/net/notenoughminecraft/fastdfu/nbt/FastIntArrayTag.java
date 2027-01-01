@@ -85,12 +85,7 @@ public final class FastIntArrayTag implements FastTag {
     public int[] getAsIntArray() {
         int[] v = values;
         if (v == null) {
-            v = new int[length];
-            byte[] b = sliceBuf;
-            int p = sliceOff;
-            for (int i = 0; i < length; i++, p += 4) {
-                v[i] = (int) INT_BE.get(b, p);
-            }
+            v = decodeFromSlice();
             this.values = v;
             this.sliceBuf = null;
             this.sliceOff = 0;
@@ -103,16 +98,17 @@ public final class FastIntArrayTag implements FastTag {
      */
     public int[] toIntArray() {
         int[] v = values;
-        if (v != null) {
-            return v.clone();
-        }
-        int[] copy = new int[length];
+        return v != null ? v.clone() : decodeFromSlice();
+    }
+
+    private int[] decodeFromSlice() {
+        int[] out = new int[length];
         byte[] b = sliceBuf;
         int p = sliceOff;
         for (int i = 0; i < length; i++, p += 4) {
-            copy[i] = (int) INT_BE.get(b, p);
+            out[i] = (int) INT_BE.get(b, p);
         }
-        return copy;
+        return out;
     }
 
     void writePayload(FastByteBuffer out) {

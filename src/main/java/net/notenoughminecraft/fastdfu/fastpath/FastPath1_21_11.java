@@ -37,10 +37,8 @@ public final class FastPath1_21_11 {
     private static final FastIntTag TAG_ONE_INT = FastIntTag.valueOf(1);
     private static final FastIntTag TAG_ZERO_INT = FastIntTag.ZERO;
 
-    private static final FastStringTag TAG_EMPTY_STATUS = FastStringTag.valueOf("minecraft:empty");
     private static final FastStringTag TAG_NOISE_BIOMES = FastStringTag.valueOf("minecraft:noise_biomes");
     private static final FastStringTag TAG_BIOMES = FastStringTag.valueOf("minecraft:biomes");
-    private static final FastStringTag TAG_TERRAIN = FastStringTag.valueOf("minecraft:terrain");
     private static final FastStringTag TAG_BRICK = FastStringTag.valueOf("minecraft:brick");
     private static final FastStringTag TAG_NAME_TAG_DISTANCE = FastStringTag.valueOf("minecraft:name_tag_distance");
     private static final FastStringTag TAG_ATTACK_ANIMATION = FastStringTag.valueOf("minecraft:attack_animation");
@@ -57,9 +55,6 @@ public final class FastPath1_21_11 {
     private static final FastStringTag TAG_EASY = FastStringTag.valueOf("easy");
     private static final FastStringTag TAG_NORMAL = FastStringTag.valueOf("normal");
     private static final FastStringTag TAG_HARD = FastStringTag.valueOf("hard");
-
-    private static final FastStringTag TAG_KEY_ATTACK_ANIM = FastStringTag.valueOf("minecraft:attack_animation");
-    private static final FastStringTag TAG_KEY_INTERACT_ANIM = FastStringTag.valueOf("minecraft:interact_animation");
 
     private static final String[] ALL_STATUSES = {
             "minecraft:empty",
@@ -121,19 +116,6 @@ public final class FastPath1_21_11 {
                     "minecraft:stone_brick_wall_from_stone_stonecutting"));
 
     // Explorer map mappings at version 50080 (before 50120 renames 5 of them).
-    private static final Map<String, String> EXPLORER_MAP_ITEM_IDS = Map.ofEntries(
-            Map.entry("minecraft:mansion", "minecraft:woodland_explorer_map"),
-            Map.entry("minecraft:monument", "minecraft:ocean_explorer_map"),
-            Map.entry("minecraft:trial_chambers", "minecraft:trial_explorer_map"),
-            Map.entry("minecraft:jungle_temple", "minecraft:jungle_explorer_map"),
-            Map.entry("minecraft:swamp_hut", "minecraft:swamp_explorer_map"),
-            Map.entry("minecraft:village_desert", "minecraft:desert_village_map"),
-            Map.entry("minecraft:village_plains", "minecraft:plains_village_map"),
-            Map.entry("minecraft:village_savanna", "minecraft:savanna_village_map"),
-            Map.entry("minecraft:village_snowy", "minecraft:snowy_village_map"),
-            Map.entry("minecraft:village_taiga", "minecraft:taiga_village_map"),
-            Map.entry("minecraft:red_x", "minecraft:buried_treasure_map"));
-
     private static final Map<String, String> EXPLORER_MAP_LEGACY_NAME_KEYS = Map.ofEntries(
             Map.entry("minecraft:mansion", "filled_map.mansion"),
             Map.entry("minecraft:monument", "filled_map.monument"),
@@ -146,14 +128,6 @@ public final class FastPath1_21_11 {
             Map.entry("minecraft:village_snowy", "filled_map.village_snowy"),
             Map.entry("minecraft:village_taiga", "filled_map.village_taiga"),
             Map.entry("minecraft:red_x", "filled_map.buried_treasure"));
-
-    // Item ID renames at version 50120.
-    private static final Map<String, String> ITEM_RENAMES_50120 = Map.of(
-            "minecraft:ocean_explorer_map", "minecraft:ocean_monument_map",
-            "minecraft:swamp_explorer_map", "minecraft:swamp_hut_map",
-            "minecraft:trial_explorer_map", "minecraft:buried_trial_chambers_map",
-            "minecraft:woodland_explorer_map", "minecraft:woodland_mansion_map",
-            "minecraft:jungle_explorer_map", "minecraft:jungle_pyramid_map");
 
     // Pre-interned FastStringTag instances for common target IDs to avoid allocating per hit.
     private static final Map<String, FastStringTag> EXPLORER_MAP_ITEM_TAGS = Map.ofEntries(
@@ -169,6 +143,7 @@ public final class FastPath1_21_11 {
             Map.entry("minecraft:village_taiga", FastStringTag.valueOf("minecraft:taiga_village_map")),
             Map.entry("minecraft:red_x", FastStringTag.valueOf("minecraft:buried_treasure_map")));
 
+    // Item ID renames at version 50120.
     private static final Map<String, FastStringTag> ITEM_RENAME_TAGS_50120 = Map.of(
             "minecraft:ocean_explorer_map", FastStringTag.valueOf("minecraft:ocean_monument_map"),
             "minecraft:swamp_explorer_map", FastStringTag.valueOf("minecraft:swamp_hut_map"),
@@ -352,25 +327,19 @@ public final class FastPath1_21_11 {
     }
 
     // -------------------------------------------------------------------------
-    // Chunk-only fixes: 50090, 50130, 51160, 51220, 51230 (fluids), 51380
+    // Chunk-only fixes: 50130, 51160, 51220, 51230 (fluids), 51380
     // -------------------------------------------------------------------------
 
     private static void upgradeChunkStatusAndSections(
             FastCompoundTag tag, boolean isOverworld, boolean eraseCache) {
-        // 50090 BlendingDataNoValueHeightFix (usually absent in 1.21.11 chunks).
-        FastCompoundTag blendingData = tag.getCompound("blending_data");
-        if (blendingData != null) {
-            FastListTag heights = blendingData.getList("heights");
-            if (heights != null) {
-                for (int i = 0; i < heights.size(); i++) {
-                    FastTag elem = heights.get(i);
-                    double d = elem instanceof FastNumericTag n ? n.doubleValue() : Double.MAX_VALUE;
-                    float f = d == Double.MAX_VALUE ? Float.MAX_VALUE : (float) d;
-                    heights.set(i, FastFloatTag.valueOf(f));
-                }
-            }
-        }
+        // 50090 BlendingDataNoValueHeightFix is intentionally omitted: 51220 unconditionally
+        // removes blending_data below before reconstructing it, and nothing reads it in between.
+        applyStatus50130AndSections(tag, eraseCache);
+        applyNoiseBiomes51160(tag);
+        applyBlendingData51220(tag, isOverworld);
+    }
 
+    private static void applyStatus50130AndSections(FastCompoundTag tag, boolean eraseCache) {
         // 50130 MergeTerrainChunkStatusFix.
         String oldStatus = ensureNamespaced(getStringOrDefault(tag, "Status", "minecraft:empty"));
         String fixedStatus = fixStatus50130(oldStatus);
@@ -435,7 +404,9 @@ public final class FastPath1_21_11 {
             tag.remove("Heightmaps");
             tag.remove("isLightOn");
         }
+    }
 
+    private static void applyNoiseBiomes51160(FastCompoundTag tag) {
         // 51160 MoveNoiseBiomesFix (root status + retrogen).
         FastTag rawStatus = tag.remove("Status");
         if (rawStatus != null) {
@@ -477,27 +448,31 @@ public final class FastPath1_21_11 {
             newRetrogen.putString("target_status", st);
             tag.put("retrogen", newRetrogen);
         }
+    }
 
+    private static void applyBlendingData51220(FastCompoundTag tag, boolean isOverworld) {
         // 51220 BlendingDataFix.
         tag.remove("blending_data");
         if (isOverworld && tag.containsKey("status")) {
-            String postStatus = ensureNamespaced(getStringOrDefault(tag, "status", "empty"));
+            String postStatus = ensureNamespaced(getStringOrDefault(tag, "status", "minecraft:empty"));
             if (!STATUSES_TO_SKIP_BLENDING.contains(postStatus)) {
-                tag.put("blending_data", createBlendingData(-4, 20));
+                tag.put("blending_data", createBlendingData(TAG_NEG_FOUR, TAG_TWENTY));
             } else if (tag.get("retrogen") instanceof FastCompoundTag retrogen) {
-                String tgt = ensureNamespaced(getStringOrDefault(retrogen, "target_status", "empty"));
+                String tgt = ensureNamespaced(getStringOrDefault(retrogen, "target_status", "minecraft:empty"));
                 if (!STATUSES_TO_SKIP_BLENDING.contains(tgt)) {
                     boolean hasBzr = retrogen.getBoolean("has_below_zero_retrogen", false);
-                    tag.put("blending_data", hasBzr ? createBlendingData(0, 16) : createBlendingData(-4, 20));
+                    tag.put("blending_data", hasBzr
+                            ? createBlendingData(TAG_ZERO_INT, TAG_SIXTEEN)
+                            : createBlendingData(TAG_NEG_FOUR, TAG_TWENTY));
                 }
             }
         }
     }
 
-    private static FastCompoundTag createBlendingData(int minSection, int maxSection) {
+    private static FastCompoundTag createBlendingData(FastIntTag minSection, FastIntTag maxSection) {
         FastCompoundTag bd = new FastCompoundTag(2);
-        bd.put("min_section", minSection == 0 ? TAG_ZERO_INT : TAG_NEG_FOUR);
-        bd.put("max_section", maxSection == 16 ? TAG_SIXTEEN : TAG_TWENTY);
+        bd.put("min_section", minSection);
+        bd.put("max_section", maxSection);
         return bd;
     }
 
@@ -1140,10 +1115,10 @@ public final class FastPath1_21_11 {
                         String rawDecType = plus.getString("type");
                         if (rawDecType != null) {
                             String decType = ensureNamespaced(rawDecType);
-                            String mappedId = EXPLORER_MAP_ITEM_IDS.get(decType);
-                            if (mappedId != null) {
-                                item.put("id", EXPLORER_MAP_ITEM_TAGS.get(decType));
-                                nsId = mappedId;
+                            FastStringTag mappedTag = EXPLORER_MAP_ITEM_TAGS.get(decType);
+                            if (mappedTag != null) {
+                                item.put("id", mappedTag);
+                                nsId = mappedTag.value();
                                 String legacyKey = EXPLORER_MAP_LEGACY_NAME_KEYS.get(decType);
                                 if (legacyKey.equals(getPlainTranslationKey(components.get("minecraft:item_name")))) {
                                     components.remove("minecraft:item_name");
@@ -1354,8 +1329,8 @@ public final class FastPath1_21_11 {
                     components.put("!minecraft:attack_animation", val);
                     components.put("!minecraft:interact_animation", val.copy());
                 } else {
-                    components.put(TAG_KEY_ATTACK_ANIM.value(), val);
-                    components.put(TAG_KEY_INTERACT_ANIM.value(), val.copy());
+                    components.put(TAG_ATTACK_ANIMATION.value(), val);
+                    components.put(TAG_INTERACT_ANIMATION.value(), val.copy());
                 }
             } else {
                 String outKey = negated ? (ns.equals(base) ? key : "!" + ns) : ns;
@@ -1496,29 +1471,22 @@ public final class FastPath1_21_11 {
     }
 
     private static void fixAttributesList(FastListTag attributes) {
-        if (attributes == null || attributes.isEmpty()) {
-            return;
-        }
-        int n = attributes.size();
-        for (int i = 0; i < n; i++) {
-            if (attributes.get(i) instanceof FastCompoundTag attr) {
-                if ("minecraft:nameplate_distance".equals(attr.getString("id"))) {
-                    attr.put("id", TAG_NAME_TAG_DISTANCE);
-                }
-            }
-        }
+        fixNameplateDistance(attributes, "id");
     }
 
     private static void fixAttributeModifiersList(FastListTag modifiers) {
-        if (modifiers == null || modifiers.isEmpty()) {
+        fixNameplateDistance(modifiers, "type");
+    }
+
+    private static void fixNameplateDistance(FastListTag list, String fieldKey) {
+        if (list == null || list.isEmpty()) {
             return;
         }
-        int n = modifiers.size();
+        int n = list.size();
         for (int i = 0; i < n; i++) {
-            if (modifiers.get(i) instanceof FastCompoundTag mod) {
-                if ("minecraft:nameplate_distance".equals(mod.getString("type"))) {
-                    mod.put("type", TAG_NAME_TAG_DISTANCE);
-                }
+            if (list.get(i) instanceof FastCompoundTag entry
+                    && "minecraft:nameplate_distance".equals(entry.getString(fieldKey))) {
+                entry.put(fieldKey, TAG_NAME_TAG_DISTANCE);
             }
         }
     }
@@ -1579,10 +1547,7 @@ public final class FastPath1_21_11 {
     // -------------------------------------------------------------------------
 
     private static void renameField(FastCompoundTag tag, String oldKey, String newKey) {
-        FastTag val = tag.remove(oldKey);
-        if (val != null) {
-            tag.put(newKey, val);
-        }
+        FastPathCommon.renameField(tag, oldKey, newKey);
     }
 
     private static String getStringOrDefault(FastCompoundTag tag, String key, String defaultValue) {
@@ -1597,20 +1562,7 @@ public final class FastPath1_21_11 {
         return null;
     }
 
-    /**
-     * Exact match for {@code NamespacedSchema.ensureNamespaced(String)}.
-     */
     private static String ensureNamespaced(String input) {
-        if ("DUMMY".equals(input)) {
-            return input;
-        }
-        int colon = input.indexOf(':');
-        if (colon == 0) {
-            return "minecraft" + input;
-        }
-        if (colon > 0) {
-            return input;
-        }
-        return "minecraft:" + input;
+        return FastPathCommon.ensureNamespaced(input);
     }
 }

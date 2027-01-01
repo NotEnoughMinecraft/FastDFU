@@ -3,8 +3,6 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MC_UNPACKED="${ROOT}/.local/mc/26.4.1/unpacked"
-SERVER_JAR="${MC_UNPACKED}/META-INF/versions/26.4.1/server-26.4.1.jar"
-LIBS_DIR="${MC_UNPACKED}/META-INF/libraries"
 
 BUILD_DIR="${ROOT}/build"
 CLASSES_DIR="${BUILD_DIR}/classes"
@@ -15,6 +13,8 @@ AOT_OUT="${BUILD_DIR}/fastdfu.aot"
 RUN_TESTS=0
 BUILD_AOT=0
 CLEAN=0
+
+source "${ROOT}/scripts/lib/common.sh"
 
 for arg in "$@"; do
   case "$arg" in
@@ -30,7 +30,7 @@ unsigned build/fastdfu.jar (gitignored).
 
 Options:
   --clean   Remove build/ before compiling
-  --test    Compile and run IoCodecTest and FastNbtTest
+  --test    Compile and run IoCodecTest, FastNbtTest, FastPath1_21_11Test, and FastPath1_20_6Test
   --aot     Produce Java 25 AOT cache at build/fastdfu.aot
 EOF
       exit 0
@@ -42,25 +42,9 @@ EOF
   esac
 done
 
-if [[ -x "/usr/lib/jvm/java-25-openjdk-amd64/bin/javac" ]]; then
-  JAVAC="/usr/lib/jvm/java-25-openjdk-amd64/bin/javac"
-  JAVA="/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
-  JAR_TOOL="/usr/lib/jvm/java-25-openjdk-amd64/bin/jar"
-else
-  JAVAC="$(command -v javac)"
-  JAVA="$(command -v java)"
-  JAR_TOOL="$(command -v jar)"
-fi
-
-if [[ ! -f "$SERVER_JAR" ]]; then
-  echo "ERROR: Missing unpacked server jar: $SERVER_JAR" >&2
-  echo "Run scripts/fetch-vanilla.sh first." >&2
-  exit 1
-fi
-if [[ ! -d "$LIBS_DIR" ]]; then
-  echo "ERROR: Missing unpacked libraries directory: $LIBS_DIR" >&2
-  exit 1
-fi
+JAVAC="$(find_java_tool 25 javac)"
+JAVA="$(find_java_tool 25 java)"
+JAR_TOOL="$(find_java_tool 25 jar)"
 
 if [[ "$CLEAN" -eq 1 ]]; then
   rm -rf "$BUILD_DIR"
@@ -68,21 +52,7 @@ fi
 
 mkdir -p "$CLASSES_DIR"
 
-# Build classpath from server-26.4.1.jar and all unpacked library jars.
-LIB_JARS=()
-while IFS= read -r -d '' jar_path; do
-  LIB_JARS+=("$jar_path")
-done < <(find "$LIBS_DIR" -type f -name '*.jar' -print0 | sort -z)
-
-if [[ "${#LIB_JARS[@]}" -eq 0 ]]; then
-  echo "ERROR: No library jars found under $LIBS_DIR" >&2
-  exit 1
-fi
-
-CP="$SERVER_JAR"
-for jar_path in "${LIB_JARS[@]}"; do
-  CP="${CP}:${jar_path}"
-done
+CP="$(build_mc_cp "$MC_UNPACKED")"
 
 MAIN_SOURCES=()
 while IFS= read -r -d '' src; do
@@ -144,17 +114,16 @@ if [[ "$RUN_TESTS" -eq 1 ]]; then
     "${TEST_SOURCES[@]}"
 
   RUN_TEST_CP="${TEST_CLASSES_DIR}:${TEST_CP}"
-  echo "==> Running IoCodecTest"
-  "$JAVA" --enable-native-access=ALL-UNNAMED -cp "$RUN_TEST_CP" net.notenoughminecraft.fastdfu.io.IoCodecTest
-
-  echo "==> Running FastNbtTest"
-  "$JAVA" --enable-native-access=ALL-UNNAMED -cp "$RUN_TEST_CP" net.notenoughminecraft.fastdfu.nbt.FastNbtTest
-
-  echo "==> Running FastPath1_21_11Test"
-  "$JAVA" --enable-native-access=ALL-UNNAMED -cp "$RUN_TEST_CP" net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11Test
-
-  echo "==> Running FastPath1_20_6Test"
-  "$JAVA" --enable-native-access=ALL-UNNAMED -cp "$RUN_TEST_CP" net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6Test
+  TEST_CLASSES=(
+    "net.notenoughminecraft.fastdfu.io.IoCodecTest"
+    "net.notenoughminecraft.fastdfu.nbt.FastNbtTest"
+    "net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11Test"
+    "net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6Test"
+  )
+  for cls in "${TEST_CLASSES[@]}"; do
+    echo "==> Running ${cls##*.}"
+    "$JAVA" --enable-native-access=ALL-UNNAMED -cp "$RUN_TEST_CP" "$cls"
+  done
 fi
 
 if [[ "$BUILD_AOT" -eq 1 ]]; then

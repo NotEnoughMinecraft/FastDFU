@@ -8,6 +8,7 @@ import java.util.HashSet;
 import java.util.Locale;
 import java.util.Set;
 import net.notenoughminecraft.fastdfu.dfu.ChunkPipeline;
+import net.notenoughminecraft.fastdfu.dfu.DfuPatchAgent;
 import net.notenoughminecraft.fastdfu.dfu.FastFileFixer;
 import net.notenoughminecraft.fastdfu.dfu.StandaloneDfu;
 import net.notenoughminecraft.fastdfu.io.RegionCodec;
@@ -95,7 +96,8 @@ public final class FastDfuMain {
         // warms lazily under lock-striped StandaloneDfu.prewarmIfNeeded().
         long prewarmStart = System.nanoTime();
         boolean needsDfu = !allowFastPath
-                || (fileFix.initialDataVersion() < StandaloneDfu.TARGET_WORLD_VERSION
+                || (fileFix.initialDataVersion() >= 0
+                && fileFix.initialDataVersion() < StandaloneDfu.TARGET_WORLD_VERSION
                 && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11.FROM_VERSION
                 && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.FROM_VERSION);
         if (needsDfu) {
@@ -141,6 +143,29 @@ public final class FastDfuMain {
         }
     }
 
+    private record ThroughputMetrics(
+            double totalChunksPerSec,
+            double pipeChunksPerSec,
+            double readMiB,
+            double writeMiB,
+            double miBPerSec,
+            double compressionRatio) {
+        static ThroughputMetrics compute(ChunkPipeline.PipelineResult r, double totalMs) {
+            double totalSec = Math.max(1e-6, totalMs / 1000.0);
+            double pipeSec = Math.max(1e-6, r.totalDurationMs() / 1000.0);
+            double readMiB = r.totalBytesRead() / (1024.0 * 1024.0);
+            double writeMiB = r.totalBytesWritten() / (1024.0 * 1024.0);
+            double ratio = r.totalBytesRead() > 0 ? (double) r.totalBytesWritten() / r.totalBytesRead() : 0.0;
+            return new ThroughputMetrics(
+                    r.totalChunks() / totalSec,
+                    r.totalChunks() / pipeSec,
+                    readMiB,
+                    writeMiB,
+                    readMiB / pipeSec,
+                    ratio);
+        }
+    }
+
     private static void printSummary(
             Config cfg,
             Path workDir,
@@ -151,16 +176,11 @@ public final class FastDfuMain {
             double prewarmMs,
             double totalMs,
             long peakRssBytes) {
-        double totalSec = Math.max(1e-6, totalMs / 1000.0);
-        double pipeSec = Math.max(1e-6, r.totalDurationMs() / 1000.0);
-        double chunksPerSec = r.totalChunks() / pipeSec;
-        double readMB = r.totalBytesRead() / (1024.0 * 1024.0);
-        double writeMB = r.totalBytesWritten() / (1024.0 * 1024.0);
-        double mbPerSec = readMB / pipeSec;
-        double ratio = r.totalBytesRead() > 0 ? (double) r.totalBytesWritten() / r.totalBytesRead() : 0.0;
+        ThroughputMetrics m = ThroughputMetrics.compute(r, totalMs);
 
         System.out.printf(Locale.ROOT,
-                "FastDFU -> 26.4.1 (%d) | mode=%s threads=%d deflate=%d compression=%s fastNbtOps=%s split1452=%s dfuPatched=%s/%s/%s libdeflate=%s%n",
+                "FastDFU -> %s (%d) | mode=%s threads=%d deflate=%d compression=%s fastNbtOps=%s split1452=%s dfuPatched=%s/%s/%s libdeflate=%s%n",
+                StandaloneDfu.TARGET_VERSION_NAME,
                 StandaloneDfu.TARGET_WORLD_VERSION,
                 cfg.mode.name().toLowerCase(Locale.ROOT),
                 cfg.threads,
@@ -168,9 +188,9 @@ public final class FastDfuMain {
                 cfg.compression.name().toLowerCase(Locale.ROOT),
                 cfg.fastNbtOpsMode.name().toLowerCase(Locale.ROOT),
                 cfg.split1452,
-                net.notenoughminecraft.fastdfu.dfu.DfuPatchAgent.isFoldPatched(),
-                net.notenoughminecraft.fastdfu.dfu.DfuPatchAgent.isCompPatched(),
-                net.notenoughminecraft.fastdfu.dfu.DfuPatchAgent.isApplyPatched(),
+                DfuPatchAgent.isFoldPatched(),
+                DfuPatchAgent.isCompPatched(),
+                DfuPatchAgent.isApplyPatched(),
                 RegionCodec.LIBDEFLATE_AVAILABLE);
         System.out.printf(Locale.ROOT,
                 "  world: %s (from DataVersion=%d, dims=%d, fileFixes=%s, legacyChunks=%d)%n",
@@ -189,7 +209,7 @@ public final class FastDfuMain {
                 r.totalPosWarnings());
         System.out.printf(Locale.ROOT,
                 "  io: read=%.2f MiB | written=%.2f MiB | ratio=%.3f | throughput=%.1f chunks/s, %.1f MiB/s (total %.1f chunks/s)%n",
-                readMB, writeMB, ratio, chunksPerSec, mbPerSec, r.totalChunks() / totalSec);
+                m.readMiB(), m.writeMiB(), m.compressionRatio(), m.pipeChunksPerSec(), m.miBPerSec(), m.totalChunksPerSec());
         if (peakRssBytes >= 0) {
             System.out.printf(Locale.ROOT, "  memory: peakRSS=%.1f MiB%n", peakRssBytes / (1024.0 * 1024.0));
         }
@@ -209,99 +229,71 @@ public final class FastDfuMain {
         if (parent != null) {
             Files.createDirectories(parent);
         }
-        double pipeSec = Math.max(1e-6, r.totalDurationMs() / 1000.0);
-        double chunksPerSec = r.totalChunks() / pipeSec;
-        double mbPerSec = (r.totalBytesRead() / (1024.0 * 1024.0)) / pipeSec;
-        double ratio = r.totalBytesRead() > 0 ? (double) r.totalBytesWritten() / r.totalBytesRead() : 0.0;
+        ThroughputMetrics m = ThroughputMetrics.compute(r, totalMs);
+        StringBuilder sb = new StringBuilder(1024);
+        sb.append("{\n");
+        appendField(sb, 2, "targetVersion", StandaloneDfu.TARGET_WORLD_VERSION, true);
+        appendField(sb, 2, "sourceDataVersion", fileFix.initialDataVersion(), true);
+        appendField(sb, 2, "world", jsonString(workDir.toString()), true);
+        appendField(sb, 2, "mode", jsonString(cfg.mode.name().toLowerCase(Locale.ROOT)), true);
+        appendField(sb, 2, "threads", cfg.threads, true);
+        appendField(sb, 2, "deflateLevel", cfg.deflateLevel, true);
+        appendField(sb, 2, "compression", jsonString(cfg.compression.name().toLowerCase(Locale.ROOT)), true);
+        appendField(sb, 2, "eraseCache", cfg.eraseCache, true);
+        appendField(sb, 2, "recreateRegionFiles", cfg.recreateRegionFiles, true);
+        appendField(sb, 2, "fastNbtOpsMode", jsonString(cfg.fastNbtOpsMode.name().toLowerCase(Locale.ROOT)), true);
+        appendField(sb, 2, "split1452", cfg.split1452, true);
+        appendField(sb, 2, "foldPatched", DfuPatchAgent.isFoldPatched(), true);
+        appendField(sb, 2, "compPatched", DfuPatchAgent.isCompPatched(), true);
+        appendField(sb, 2, "applyPatched", DfuPatchAgent.isApplyPatched(), true);
+        appendField(sb, 2, "libdeflateAvailable", RegionCodec.LIBDEFLATE_AVAILABLE, true);
+        appendField(sb, 2, "fileFixesRan", fileFix.fileFixesRan(), true);
+        appendField(sb, 2, "dimensions", r.dimensionsDiscovered(), true);
+        appendField(sb, 2, "legacyAffectedChunks", fileFix.legacyStructures().totalAffectedChunks(), true);
+        sb.append("  \"timingMs\": {\n");
+        appendField(sb, 4, "copy", fmt(copyMs, 3), true);
+        appendField(sb, 4, "init", fmt(initMs, 3), true);
+        appendField(sb, 4, "fileFix", fmt(fileFix.durationMs(), 3), true);
+        appendField(sb, 4, "prewarm", fmt(prewarmMs, 3), true);
+        appendField(sb, 4, "entities", fmt(r.entities().durationMs(), 3), true);
+        appendField(sb, 4, "poi", fmt(r.poi().durationMs(), 3), true);
+        appendField(sb, 4, "region", fmt(r.region().durationMs(), 3), true);
+        appendField(sb, 4, "pipeline", fmt(r.totalDurationMs(), 3), true);
+        appendField(sb, 4, "total", fmt(totalMs, 3), false);
+        sb.append("  },\n");
+        sb.append("  \"chunks\": {\n");
+        appendField(sb, 4, "total", r.totalChunks(), true);
+        appendField(sb, 4, "converted", r.totalConverted(), true);
+        appendField(sb, 4, "skipped", r.totalSkipped(), true);
+        appendField(sb, 4, "fastPath", r.totalFastPath(), true);
+        appendField(sb, 4, "fastPathBailouts", r.totalFastPathBailouts(), true);
+        appendField(sb, 4, "posWarnings", r.totalPosWarnings(), true);
+        appendField(sb, 4, "entities", categoryJson(r.entities()), true);
+        appendField(sb, 4, "poi", categoryJson(r.poi()), true);
+        appendField(sb, 4, "region", categoryJson(r.region()), false);
+        sb.append("  },\n");
+        sb.append("  \"io\": {\n");
+        appendField(sb, 4, "bytesRead", r.totalBytesRead(), true);
+        appendField(sb, 4, "bytesWritten", r.totalBytesWritten(), true);
+        appendField(sb, 4, "compressionRatio", fmt(m.compressionRatio(), 6), true);
+        appendField(sb, 4, "chunksPerSec", fmt(m.pipeChunksPerSec(), 3), true);
+        appendField(sb, 4, "miBPerSec", fmt(m.miBPerSec(), 3), false);
+        sb.append("  },\n");
+        appendField(sb, 2, "peakRssBytes", peakRssBytes, false);
+        sb.append("}\n");
+        Files.writeString(cfg.statsPath, sb.toString(), StandardCharsets.UTF_8);
+    }
 
-        String json = String.format(Locale.ROOT,
-                """
-                {
-                  "targetVersion": %d,
-                  "sourceDataVersion": %d,
-                  "world": %s,
-                  "mode": %s,
-                  "threads": %d,
-                  "deflateLevel": %d,
-                  "compression": %s,
-                  "eraseCache": %s,
-                  "recreateRegionFiles": %s,
-                  "fastNbtOpsMode": %s,
-                  "split1452": %s,
-                  "foldPatched": %s,
-                  "libdeflateAvailable": %s,
-                  "fileFixesRan": %s,
-                  "dimensions": %d,
-                  "legacyAffectedChunks": %d,
-                  "timingMs": {
-                    "copy": %.3f,
-                    "init": %.3f,
-                    "fileFix": %.3f,
-                    "prewarm": %.3f,
-                    "entities": %.3f,
-                    "poi": %.3f,
-                    "region": %.3f,
-                    "pipeline": %.3f,
-                    "total": %.3f
-                  },
-                  "chunks": {
-                    "total": %d,
-                    "converted": %d,
-                    "skipped": %d,
-                    "posWarnings": %d,
-                    "entities": %s,
-                    "poi": %s,
-                    "region": %s
-                  },
-                  "io": {
-                    "bytesRead": %d,
-                    "bytesWritten": %d,
-                    "compressionRatio": %.6f,
-                    "chunksPerSec": %.3f,
-                    "miBPerSec": %.3f
-                  },
-                  "peakRssBytes": %d
-                }
-                """,
-                StandaloneDfu.TARGET_WORLD_VERSION,
-                fileFix.initialDataVersion(),
-                jsonString(workDir.toString()),
-                jsonString(cfg.mode.name().toLowerCase(Locale.ROOT)),
-                cfg.threads,
-                cfg.deflateLevel,
-                jsonString(cfg.compression.name().toLowerCase(Locale.ROOT)),
-                cfg.eraseCache,
-                cfg.recreateRegionFiles,
-                jsonString(cfg.fastNbtOpsMode.name().toLowerCase(Locale.ROOT)),
-                cfg.split1452,
-                net.notenoughminecraft.fastdfu.dfu.DfuPatchAgent.isFoldPatched(),
-                RegionCodec.LIBDEFLATE_AVAILABLE,
-                fileFix.fileFixesRan(),
-                r.dimensionsDiscovered(),
-                fileFix.legacyStructures().totalAffectedChunks(),
-                copyMs,
-                initMs,
-                fileFix.durationMs(),
-                prewarmMs,
-                r.entities().durationMs(),
-                r.poi().durationMs(),
-                r.region().durationMs(),
-                r.totalDurationMs(),
-                totalMs,
-                r.totalChunks(),
-                r.totalConverted(),
-                r.totalSkipped(),
-                r.totalPosWarnings(),
-                categoryJson(r.entities()),
-                categoryJson(r.poi()),
-                categoryJson(r.region()),
-                r.totalBytesRead(),
-                r.totalBytesWritten(),
-                ratio,
-                chunksPerSec,
-                mbPerSec,
-                peakRssBytes);
-        Files.writeString(cfg.statsPath, json, StandardCharsets.UTF_8);
+    private static void appendField(StringBuilder sb, int indent, String key, Object rawJsonValue, boolean comma) {
+        sb.repeat(' ', indent).append('"').append(key).append("\": ").append(rawJsonValue);
+        if (comma) {
+            sb.append(',');
+        }
+        sb.append('\n');
+    }
+
+    private static String fmt(double value, int decimals) {
+        return String.format(Locale.ROOT, "%." + decimals + "f", value);
     }
 
     private static String categoryJson(ChunkPipeline.CategoryStats s) {
@@ -377,21 +369,13 @@ public final class FastDfuMain {
                 }
                 case "--deflate-level" -> {
                     cfg.deflateLevel = Integer.parseInt(requireValue(args, ++i, "--deflate-level"));
-                    if (cfg.deflateLevel != -1 && (cfg.deflateLevel < 1 || cfg.deflateLevel > 12)) {
-                        throw new IllegalArgumentException("--deflate-level must be -1 or 1..12");
+                    if (cfg.deflateLevel != -1 && (cfg.deflateLevel < 0 || cfg.deflateLevel > RegionCodec.MAX_LIBDEFLATE_LEVEL)) {
+                        throw new IllegalArgumentException(
+                                "--deflate-level must be -1 or 0.." + RegionCodec.MAX_LIBDEFLATE_LEVEL);
                     }
                 }
-                case "--compression" -> {
-                    String v = requireValue(args, ++i, "--compression").toLowerCase(Locale.ROOT);
-                    cfg.compression = switch (v) {
-                        case "keep" -> ChunkPipeline.CompressionOverride.KEEP;
-                        case "gzip" -> ChunkPipeline.CompressionOverride.GZIP;
-                        case "deflate" -> ChunkPipeline.CompressionOverride.DEFLATE;
-                        case "lz4" -> ChunkPipeline.CompressionOverride.LZ4;
-                        case "none" -> ChunkPipeline.CompressionOverride.NONE;
-                        default -> throw new IllegalArgumentException("Invalid --compression: " + v);
-                    };
-                }
+                case "--compression" -> cfg.compression = parseEnumFlag("--compression", requireValue(args, ++i, "--compression"),
+                        ChunkPipeline.CompressionOverride.class);
                 case "--eraseCache" -> cfg.eraseCache = true;
                 case "--recreateRegionFiles" -> cfg.recreateRegionFiles = true;
                 case "--mode" -> {
@@ -405,14 +389,9 @@ public final class FastDfuMain {
                 case "--fixed-epoch-ms" ->
                         cfg.fixedEpochMs = Long.parseLong(requireValue(args, ++i, "--fixed-epoch-ms"));
                 case "--use-fast-nbtops" -> {
-                    if (i + 1 < args.length && !args[i + 1].startsWith("--")) {
-                        String v = args[++i].toLowerCase(Locale.ROOT);
-                        cfg.fastNbtOpsMode = switch (v) {
-                            case "auto" -> ChunkPipeline.FastNbtOpsMode.AUTO;
-                            case "true" -> ChunkPipeline.FastNbtOpsMode.TRUE;
-                            case "false" -> ChunkPipeline.FastNbtOpsMode.FALSE;
-                            default -> throw new IllegalArgumentException("Invalid --use-fast-nbtops: " + v + " (expected auto|true|false)");
-                        };
+                    if (i + 1 < args.length && !args[i + 1].startsWith("-")) {
+                        cfg.fastNbtOpsMode = parseEnumFlag("--use-fast-nbtops", args[++i],
+                                ChunkPipeline.FastNbtOpsMode.class);
                     } else {
                         cfg.fastNbtOpsMode = ChunkPipeline.FastNbtOpsMode.TRUE;
                     }
@@ -429,6 +408,14 @@ public final class FastDfuMain {
         return cfg;
     }
 
+    private static <E extends Enum<E>> E parseEnumFlag(String flag, String rawValue, Class<E> enumType) {
+        try {
+            return Enum.valueOf(enumType, rawValue.toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid " + flag + ": " + rawValue);
+        }
+    }
+
     private static String requireValue(String[] args, int index, String flag) {
         if (index >= args.length) {
             throw new IllegalArgumentException("Missing value for " + flag);
@@ -437,23 +424,29 @@ public final class FastDfuMain {
     }
 
     private static void printUsage() {
-        System.out.println("""
+        System.out.printf(Locale.ROOT, """
                 Usage: FastDfuMain --world <dir> [options]
 
                 Options:
                   --world <dir>                Source world directory
                   --out <dir>                  Destination directory (default: modify --world in-place)
                   --threads <N>                Worker threads (default: availableProcessors)
-                  --deflate-level <-1|1..12>   Zlib/gzip level (-1 = JDK default, default: 4)
+                  --deflate-level <-1|0..%d>   Zlib/gzip level (-1 = JDK default, default: %d)
                   --compression <mode>         keep | deflate | lz4 | none | gzip (default: keep)
                   --eraseCache                 Remove Heightmaps, isLightOn, BlockLight, SkyLight
-                  --recreateRegionFiles        Rewrite all valid chunks even if already at 26.4.1
+                  --recreateRegionFiles        Rewrite all valid chunks even if already at %s
                   --mode <fast|exact-dfu>      fast (default) or exact-dfu parity mode
                   --fixed-epoch-ms <ms>        Deterministic timestamp for LastPlayed and .mca headers
-                  --use-fast-nbtops <mode>     auto (default: >=1452) | true | false
-                  --split-1452                 Split <1452 chunks into NbtOps(->1452) + FastNbtOps(->target)
+                  --use-fast-nbtops [mode]     auto (default: >=%d) | true (when omitted) | false
+                  --split-1452                 Split <%d chunks into NbtOps(->%d) + FastNbtOps(->target)
                   --stats <json-path>          Write JSON performance stats to file
                   --aot-warmup                 Warm classes for Java 25 -XX:AOTCacheOutput and exit
-                """);
+                %n""",
+                RegionCodec.MAX_LIBDEFLATE_LEVEL,
+                RegionCodec.DEFAULT_DEFLATE_LEVEL,
+                StandaloneDfu.TARGET_VERSION_NAME,
+                StandaloneDfu.FAST_NBTOPS_MIN_VERSION,
+                StandaloneDfu.FAST_NBTOPS_MIN_VERSION,
+                StandaloneDfu.FAST_NBTOPS_MIN_VERSION);
     }
 }

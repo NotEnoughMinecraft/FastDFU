@@ -4,8 +4,6 @@ import com.mojang.datafixers.DSL;
 import com.mojang.datafixers.DataFixer;
 import com.mojang.serialization.Dynamic;
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -65,13 +63,7 @@ public final class FastPath1_20_6Test {
     }
 
     private static void testZeroMojangDependency() throws IOException {
-        try (InputStream in = FastPath1_20_6.class.getResourceAsStream("FastPath1_20_6.class")) {
-            assertTrue("FastPath1_20_6.class resource exists", in != null);
-            String ascii = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
-            assertTrue("No net/minecraft ref", !ascii.contains("net/minecraft/"));
-            assertTrue("No com/mojang ref", !ascii.contains("com/mojang/"));
-            assertTrue("No org/apache/logging ref", !ascii.contains("org/apache/logging/"));
-        }
+        FastPathTestSupport.assertClassHasNoMojangDeps(FastPath1_20_6.class, FastPath1_20_6Test::assertTrue);
         assertTrue("canHandleChunk(3839)", FastPath1_20_6.canHandleChunk(3839));
         assertTrue("!canHandleChunk(3838)", !FastPath1_20_6.canHandleChunk(3838));
         assertTrue("!canHandleChunk(4671)", !FastPath1_20_6.canHandleChunk(4671));
@@ -675,6 +667,46 @@ public final class FastPath1_20_6Test {
         FastCompoundTag c6 = baseChunk("minecraft:full");
         c6.put("entities", listOf(entity("minecraft:creaking")));
         checkBailout("post-3839 entity creaking", c6);
+
+        // 7. Regression: painting/variant and non-string lock must not bypass nested bailout checks.
+        FastCompoundTag c7 = baseChunk("minecraft:full");
+        FastCompoundTag pComps = new FastCompoundTag();
+        pComps.putString("minecraft:painting/variant", "minecraft:kebab");
+        pComps.putString("minecraft:custom_name", "{\"text\":\"hi\",\"color\":\"red\"}");
+        FastCompoundTag pChest = be("minecraft:chest");
+        pChest.put("Items", listOf(item("minecraft:painting", pComps)));
+        c7.put("block_entities", listOf(pChest));
+        checkBailout("painting/variant does not bypass nested text bailout", c7);
+
+        FastCompoundTag c8 = baseChunk("minecraft:full");
+        FastCompoundTag lComps = new FastCompoundTag();
+        lComps.putInt("minecraft:lock", 42);
+        lComps.putString("minecraft:custom_name", "{\"text\":\"hi\",\"color\":\"red\"}");
+        FastCompoundTag lChest = be("minecraft:chest");
+        lChest.put("Items", listOf(item("minecraft:chest", lComps)));
+        c8.put("block_entities", listOf(lChest));
+        checkBailout("non-string lock does not bypass nested text bailout", c8);
+
+        // 8. Regression: food.using_converts_to moved to minecraft:use_remainder must only upgrade once.
+        FastCompoundTag c9 = baseChunk("minecraft:full");
+        FastCompoundTag remComps = new FastCompoundTag();
+        remComps.putInt("minecraft:custom_model_data", 42);
+        remComps.putString("minecraft:lock", "key");
+        FastCompoundTag remFood = new FastCompoundTag();
+        remFood.putInt("nutrition", 2);
+        remFood.putFloat("saturation", 1.0f);
+        remFood.putFloat("eat_seconds", 3.0f);
+        remComps.put("minecraft:food", remFood);
+        FastCompoundTag outerFood = new FastCompoundTag();
+        outerFood.putInt("nutrition", 4);
+        outerFood.putFloat("saturation", 2.0f);
+        outerFood.put("using_converts_to", item("minecraft:apple", remComps));
+        FastCompoundTag outerComps = new FastCompoundTag();
+        outerComps.put("minecraft:food", outerFood);
+        FastCompoundTag fChest = be("minecraft:chest");
+        fChest.put("Items", listOf(item("minecraft:mushroom_stew", outerComps)));
+        c9.put("block_entities", listOf(fChest));
+        checkChunk("food.using_converts_to upgraded exactly once", c9, "minecraft:overworld", false);
     }
 
     private static void testRealSeedWorldAndBenchmark() throws Exception {
@@ -703,7 +735,11 @@ public final class FastPath1_20_6Test {
             Path dimRoot = dimInfo[1].isEmpty() ? worldDir : worldDir.resolve(dimInfo[1]);
             Path regionDir = dimRoot.resolve("region");
             if (Files.isDirectory(regionDir)) {
-                for (Path mca : Files.list(regionDir).filter(p -> p.toString().endsWith(".mca")).sorted().toList()) {
+                List<Path> mcaFiles;
+                try (var stream = Files.list(regionDir)) {
+                    mcaFiles = stream.filter(p -> p.toString().endsWith(".mca")).sorted().toList();
+                }
+                for (Path mca : mcaFiles) {
                     McaFile.RegionCoords coords = McaFile.parseRegionFileName(mca.getFileName().toString());
                     if (coords == null) {
                         continue;
@@ -754,7 +790,11 @@ public final class FastPath1_20_6Test {
             }
             Path entDir = dimRoot.resolve("entities");
             if (Files.isDirectory(entDir)) {
-                for (Path mca : Files.list(entDir).filter(p -> p.toString().endsWith(".mca")).sorted().toList()) {
+                List<Path> entFiles;
+                try (var stream = Files.list(entDir)) {
+                    entFiles = stream.filter(p -> p.toString().endsWith(".mca")).sorted().toList();
+                }
+                for (Path mca : entFiles) {
                     McaFile.RegionCoords coords = McaFile.parseRegionFileName(mca.getFileName().toString());
                     if (coords == null) {
                         continue;
@@ -868,14 +908,7 @@ public final class FastPath1_20_6Test {
             vanOut.remove("__context");
         }
         if (eraseCache) {
-            vanOut.remove("Heightmaps");
-            vanOut.remove("isLightOn");
-            for (net.minecraft.nbt.Tag el : vanOut.getListOrEmpty("sections")) {
-                if (el instanceof CompoundTag s) {
-                    s.remove("BlockLight");
-                    s.remove("SkyLight");
-                }
-            }
+            FastPathTestSupport.eraseVanillaCache(vanOut);
         }
         vanOut.putInt("DataVersion", 5141);
         assertExact("CHUNK " + name, fastOut, FastNbtBridge.fromVanilla(vanOut));
@@ -929,46 +962,7 @@ public final class FastPath1_20_6Test {
     }
 
     private static void printFirstDiff(String path, FastTag a, FastTag b) {
-        if (a.id() != b.id()) {
-            System.err.println("  type mismatch at " + path + ": actual=" + a.id() + "(" + a + ") vs expected=" + b.id() + "(" + b + ")");
-            return;
-        }
-        if (a instanceof FastCompoundTag ca && b instanceof FastCompoundTag cb) {
-            for (String k : ca.keySet()) {
-                if (!cb.containsKey(k)) {
-                    System.err.println("  extra key at " + path + "." + k + ": " + ca.get(k));
-                    return;
-                }
-                if (!ca.get(k).exactEquals(cb.get(k))) {
-                    printFirstDiff(path + "." + k, ca.get(k), cb.get(k));
-                    return;
-                }
-            }
-            for (String k : cb.keySet()) {
-                if (!ca.containsKey(k)) {
-                    System.err.println("  missing key at " + path + "." + k + ": " + cb.get(k));
-                    return;
-                }
-            }
-        } else if (a instanceof FastListTag la && b instanceof FastListTag lb) {
-            if (la.size() != lb.size()) {
-                System.err.println("  list size mismatch at " + path + ": actual=" + la.size() + " vs expected=" + lb.size());
-                return;
-            }
-            if (la.isEmpty() && la.elementType() != lb.elementType()) {
-                System.err.println("  empty list elementType mismatch at " + path
-                        + ": actual=" + la.elementType() + " vs expected=" + lb.elementType());
-                return;
-            }
-            for (int i = 0; i < la.size(); i++) {
-                if (!la.get(i).exactEquals(lb.get(i))) {
-                    printFirstDiff(path + "[" + i + "]", la.get(i), lb.get(i));
-                    return;
-                }
-            }
-        } else {
-            System.err.println("  value mismatch at " + path + ": actual=" + a + " vs expected=" + b);
-        }
+        FastPathTestSupport.printFirstDiff(path, a, b);
     }
 
     private static FastCompoundTag baseChunk(String status) {

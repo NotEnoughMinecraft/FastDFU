@@ -5,16 +5,12 @@ import com.mojang.datafixers.DataFixer;
 import com.mojang.datafixers.schemas.Schema;
 import com.mojang.datafixers.types.Type;
 import com.mojang.serialization.Dynamic;
-import java.io.IOException;
-import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.zip.GZIPInputStream;
-import net.minecraft.SharedConstants;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
@@ -26,14 +22,11 @@ import net.notenoughminecraft.fastdfu.dfu.StandaloneDfu;
 import net.notenoughminecraft.fastdfu.io.ByteSlice;
 import net.notenoughminecraft.fastdfu.io.McaFile;
 import net.notenoughminecraft.fastdfu.io.RegionCodec;
-import net.notenoughminecraft.fastdfu.nbt.FastByteTag;
 import net.notenoughminecraft.fastdfu.nbt.FastCompoundTag;
 import net.notenoughminecraft.fastdfu.nbt.FastDoubleTag;
-import net.notenoughminecraft.fastdfu.nbt.FastFloatTag;
 import net.notenoughminecraft.fastdfu.nbt.FastIntTag;
 import net.notenoughminecraft.fastdfu.nbt.FastListTag;
 import net.notenoughminecraft.fastdfu.nbt.FastLongArrayTag;
-import net.notenoughminecraft.fastdfu.nbt.FastLongTag;
 import net.notenoughminecraft.fastdfu.nbt.FastNbtBridge;
 import net.notenoughminecraft.fastdfu.nbt.FastNbtIo;
 import net.notenoughminecraft.fastdfu.nbt.FastStringTag;
@@ -76,18 +69,9 @@ public final class FastPath1_21_11Test {
     // 1. Isolation check: FastPath1_21_11 must never reference net.minecraft/com.mojang
     // -------------------------------------------------------------------------
 
-    private static void testZeroMojangDependency() throws IOException {
-        try (InputStream in = FastPath1_21_11.class.getResourceAsStream("FastPath1_21_11.class")) {
-            assertTrue("FastPath1_21_11.class resource exists", in != null);
-            byte[] bytecode = in.readAllBytes();
-            String ascii = new String(bytecode, java.nio.charset.StandardCharsets.ISO_8859_1);
-            assertTrue("No net/minecraft reference in FastPath1_21_11.class",
-                    !ascii.contains("net/minecraft/"));
-            assertTrue("No com/mojang reference in FastPath1_21_11.class",
-                    !ascii.contains("com/mojang/"));
-            assertTrue("No org/apache/logging reference in FastPath1_21_11.class",
-                    !ascii.contains("org/apache/logging/"));
-        }
+    private static void testZeroMojangDependency() throws java.io.IOException {
+        FastPathTestSupport.assertClassHasNoMojangDeps(FastPath1_21_11.class, FastPath1_21_11Test::assertTrue);
+        FastPathTestSupport.assertClassHasNoMojangDeps(FastPathCommon.class, FastPath1_21_11Test::assertTrue);
         assertTrue("canHandleChunk(4671)", FastPath1_21_11.canHandleChunk(4671));
         assertTrue("!canHandleChunk(4670)", !FastPath1_21_11.canHandleChunk(4670));
         assertTrue("!canHandleChunk(4672)", !FastPath1_21_11.canHandleChunk(4672));
@@ -163,10 +147,10 @@ public final class FastPath1_21_11Test {
         bd.putInt("min_section", -4);
         bd.putInt("max_section", 20);
         hChunk.put("blending_data", bd);
-        // Wait: 51220 removes blending_data afterwards, so test directly on empty chunk in nether vs overworld.
+        // 51220 removes blending_data afterwards, verifying parity when blending_data.heights is present.
         checkChunk("50090 blending heights", hChunk, "minecraft:overworld", false);
 
-        // Verify 50090 with float conversion when checked before 51220: also verify full chunk with pre-existing Status+status!
+        // Verify full chunk with pre-existing Status+status!
         FastCompoundTag dualStatus = baseChunk("minecraft:full");
         dualStatus.putString("status", "minecraft:spawn");
         dualStatus.put("sections", sampleSections());
@@ -1042,13 +1026,7 @@ public final class FastPath1_21_11Test {
         }
 
         // level.dat
-        CompoundTag levelRoot;
-        try (InputStream in = new GZIPInputStream(Files.newInputStream(worldDir.resolve("level.dat")))) {
-            levelRoot = NbtIo.readCompressed(in, NbtAccounter.unlimitedHeap());
-        } catch (IOException e) {
-            // readCompressed expects gzipped stream, so pass path directly.
-            levelRoot = NbtIo.readCompressed(worldDir.resolve("level.dat"), NbtAccounter.unlimitedHeap());
-        }
+        CompoundTag levelRoot = NbtIo.readCompressed(worldDir.resolve("level.dat"), NbtAccounter.unlimitedHeap());
         CompoundTag levelData = levelRoot.getCompoundOrEmpty("Data");
         FastCompoundTag fastLevelData = FastNbtBridge.fromVanilla(levelData);
         checkLevel("real 1.21.11 level.dat 4671->4772", fastLevelData, 4671, 4772);
@@ -1075,7 +1053,11 @@ public final class FastPath1_21_11Test {
             Path dimRoot = dimInfo[1].isEmpty() ? worldDir : worldDir.resolve(dimInfo[1]);
             Path regionDir = dimRoot.resolve("region");
             if (Files.isDirectory(regionDir)) {
-                for (Path mca : Files.list(regionDir).filter(p -> p.toString().endsWith(".mca")).sorted().toList()) {
+                List<Path> mcaFiles;
+                try (var stream = Files.list(regionDir)) {
+                    mcaFiles = stream.filter(p -> p.toString().endsWith(".mca")).sorted().toList();
+                }
+                for (Path mca : mcaFiles) {
                     McaFile.RegionCoords coords = McaFile.parseRegionFileName(mca.getFileName().toString());
                     if (coords == null) {
                         continue;
@@ -1120,7 +1102,11 @@ public final class FastPath1_21_11Test {
 
             Path entDir = dimRoot.resolve("entities");
             if (Files.isDirectory(entDir)) {
-                for (Path mca : Files.list(entDir).filter(p -> p.toString().endsWith(".mca")).sorted().toList()) {
+                List<Path> entFiles;
+                try (var stream = Files.list(entDir)) {
+                    entFiles = stream.filter(p -> p.toString().endsWith(".mca")).sorted().toList();
+                }
+                for (Path mca : entFiles) {
                     McaFile.RegionCoords coords = McaFile.parseRegionFileName(mca.getFileName().toString());
                     if (coords == null) {
                         continue;
@@ -1228,15 +1214,7 @@ public final class FastPath1_21_11Test {
             vanOut.remove("__context");
         }
         if (eraseCache) {
-            vanOut.remove("Heightmaps");
-            vanOut.remove("isLightOn");
-            net.minecraft.nbt.ListTag secs = vanOut.getListOrEmpty("sections");
-            for (net.minecraft.nbt.Tag el : secs) {
-                if (el instanceof CompoundTag sec) {
-                    sec.remove("BlockLight");
-                    sec.remove("SkyLight");
-                }
-            }
+            FastPathTestSupport.eraseVanillaCache(vanOut);
         }
         vanOut.putInt("DataVersion", 5141);
         FastCompoundTag vanFast = FastNbtBridge.fromVanilla(vanOut);
@@ -1301,48 +1279,7 @@ public final class FastPath1_21_11Test {
     }
 
     private static void printFirstDiff(String path, FastTag a, FastTag b) {
-        if (a.id() != b.id()) {
-            System.err.println("  type mismatch at " + path + ": actual=" + a.id() + "(" + a + ") vs expected=" + b.id() + "(" + b + ")");
-            return;
-        }
-        if (a instanceof FastCompoundTag ca && b instanceof FastCompoundTag cb) {
-            for (String k : ca.keySet()) {
-                if (!cb.containsKey(k)) {
-                    System.err.println("  extra key at " + path + "." + k + ": " + ca.get(k));
-                    return;
-                }
-                FastTag va = ca.get(k);
-                FastTag vb = cb.get(k);
-                if (!va.exactEquals(vb)) {
-                    printFirstDiff(path + "." + k, va, vb);
-                    return;
-                }
-            }
-            for (String k : cb.keySet()) {
-                if (!ca.containsKey(k)) {
-                    System.err.println("  missing key at " + path + "." + k + ": " + cb.get(k));
-                    return;
-                }
-            }
-        } else if (a instanceof FastListTag la && b instanceof FastListTag lb) {
-            if (la.size() != lb.size()) {
-                System.err.println("  list size mismatch at " + path + ": actual=" + la.size() + " vs expected=" + lb.size());
-                return;
-            }
-            if (la.isEmpty() && la.elementType() != lb.elementType()) {
-                System.err.println("  empty list elementType mismatch at " + path
-                        + ": actual=" + la.elementType() + " vs expected=" + lb.elementType());
-                return;
-            }
-            for (int i = 0; i < la.size(); i++) {
-                if (!la.get(i).exactEquals(lb.get(i))) {
-                    printFirstDiff(path + "[" + i + "]", la.get(i), lb.get(i));
-                    return;
-                }
-            }
-        } else {
-            System.err.println("  value mismatch at " + path + ": actual=" + a + " vs expected=" + b);
-        }
+        FastPathTestSupport.printFirstDiff(path, a, b);
     }
 
     private static FastCompoundTag baseChunk(String status) {

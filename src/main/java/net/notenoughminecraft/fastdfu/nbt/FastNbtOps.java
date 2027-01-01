@@ -180,7 +180,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
 
     @Override
     public DataResult<FastTag> mergeToMap(FastTag map, MapLike<FastTag> values) {
-        if (!(map instanceof FastCompoundTag) && !(map instanceof FastEndTag)) {
+        if (!isMapOrEmpty(map)) {
             return DataResult.error(() -> "mergeToMap called with not a map: " + map, map);
         }
         // Fast path when merging a FastMapLike directly (no Stream/Pair allocations).
@@ -197,51 +197,53 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         if (!it.hasNext()) {
             return DataResult.success(map == empty() ? emptyMap() : map);
         }
-        FastCompoundTag output = (map instanceof FastCompoundTag c) ? c.shallowCopy() : new FastCompoundTag();
+        FastCompoundTag output = newMergedCompound(map);
         List<FastTag> invalidKeys = null;
         while (it.hasNext()) {
             Pair<FastTag, FastTag> entry = it.next();
-            FastTag k = entry.getFirst();
-            if (k instanceof FastStringTag s) {
-                output.put(s.value(), entry.getSecond());
-            } else {
-                if (invalidKeys == null) {
-                    invalidKeys = new ArrayList<>();
-                }
-                invalidKeys.add(k);
-            }
+            invalidKeys = putMergedEntry(output, invalidKeys, entry.getFirst(), entry.getSecond());
         }
-        if (invalidKeys != null) {
-            List<FastTag> bad = invalidKeys;
-            return DataResult.error(() -> "some keys are not strings: " + bad, output);
-        }
-        return DataResult.success(output);
+        return finishMapMerge(output, invalidKeys);
     }
 
     @Override
     public DataResult<FastTag> mergeToMap(FastTag map, Map<FastTag, FastTag> values) {
-        if (!(map instanceof FastCompoundTag) && !(map instanceof FastEndTag)) {
+        if (!isMapOrEmpty(map)) {
             return DataResult.error(() -> "mergeToMap called with not a map: " + map, map);
         }
         if (values.isEmpty()) {
             return DataResult.success(map == empty() ? emptyMap() : map);
         }
-        FastCompoundTag output = (map instanceof FastCompoundTag c) ? c.shallowCopy() : new FastCompoundTag();
+        FastCompoundTag output = newMergedCompound(map);
         List<FastTag> invalidKeys = null;
         for (Map.Entry<FastTag, FastTag> entry : values.entrySet()) {
-            FastTag k = entry.getKey();
-            if (k instanceof FastStringTag s) {
-                output.put(s.value(), entry.getValue());
-            } else {
-                if (invalidKeys == null) {
-                    invalidKeys = new ArrayList<>();
-                }
-                invalidKeys.add(k);
-            }
+            invalidKeys = putMergedEntry(output, invalidKeys, entry.getKey(), entry.getValue());
         }
+        return finishMapMerge(output, invalidKeys);
+    }
+
+    private static boolean isMapOrEmpty(FastTag map) {
+        return map instanceof FastCompoundTag || map instanceof FastEndTag;
+    }
+
+    private static FastCompoundTag newMergedCompound(FastTag map) {
+        return (map instanceof FastCompoundTag c) ? c.shallowCopy() : new FastCompoundTag();
+    }
+
+    private static List<FastTag> putMergedEntry(
+            FastCompoundTag output, List<FastTag> invalidKeys, FastTag key, FastTag value) {
+        if (key instanceof FastStringTag s) {
+            output.put(s.value(), value);
+            return invalidKeys;
+        }
+        List<FastTag> bad = invalidKeys != null ? invalidKeys : new ArrayList<>();
+        bad.add(key);
+        return bad;
+    }
+
+    private static DataResult<FastTag> finishMapMerge(FastCompoundTag output, List<FastTag> invalidKeys) {
         if (invalidKeys != null) {
-            List<FastTag> bad = invalidKeys;
-            return DataResult.error(() -> "some keys are not strings: " + bad, output);
+            return DataResult.error(() -> "some keys are not strings: " + invalidKeys, output);
         }
         return DataResult.success(output);
     }

@@ -76,11 +76,7 @@ public final class FastNbtBridge {
     }
 
     public static FastCompoundTag fromVanilla(CompoundTag src) {
-        FastCompoundTag dst = new FastCompoundTag(src.size());
-        for (Map.Entry<String, Tag> e : src.entrySet()) {
-            dst.putUnique(e.getKey(), fromVanillaTag(e.getValue()));
-        }
-        return dst;
+        return fromVanilla(src, true);
     }
 
     /**
@@ -88,43 +84,29 @@ public final class FastNbtBridge {
      * backing arrays. Callers must discard {@code src} and avoid mutating its array tags afterward.
      */
     public static FastCompoundTag fromVanillaTakeOwnership(CompoundTag src) {
-        FastCompoundTag dst = new FastCompoundTag(src.size());
-        for (Map.Entry<String, Tag> e : src.entrySet()) {
-            dst.putUnique(e.getKey(), fromVanillaTagTakeOwnership(e.getValue()));
-        }
-        return dst;
+        return fromVanilla(src, false);
     }
 
     public static FastTag fromVanillaTag(Tag src) {
-        return switch (src) {
-            case EndTag ignored -> FastEndTag.INSTANCE;
-            case ByteTag b -> FastByteTag.valueOf(b.value());
-            case ShortTag s -> FastShortTag.valueOf(s.value());
-            case IntTag i -> FastIntTag.valueOf(i.value());
-            case LongTag l -> FastLongTag.valueOf(l.value());
-            case FloatTag f -> FastFloatTag.ofRawBits(Float.floatToRawIntBits(f.value()));
-            case DoubleTag d -> FastDoubleTag.ofRawBits(Double.doubleToRawLongBits(d.value()));
-            case ByteArrayTag ba -> FastByteArrayTag.of(ba.getAsByteArray().clone());
-            case StringTag st -> FastStringTag.valueOf(st.value());
-            case ListTag list -> {
-                int n = list.size();
-                FastListTag dst = new FastListTag(n, FastTag.TAG_END);
-                for (int i = 0; i < n; i++) {
-                    dst.add(fromVanillaTag(list.get(i)));
-                }
-                yield dst;
-            }
-            case CompoundTag c -> fromVanilla(c);
-            case IntArrayTag ia -> FastIntArrayTag.of(ia.getAsIntArray().clone());
-            case LongArrayTag la -> FastLongArrayTag.of(la.getAsLongArray().clone());
-            default -> throw new IllegalArgumentException("Unsupported vanilla Tag type: " + src.getClass());
-        };
+        return fromVanillaTag(src, true);
     }
 
     /**
      * Converts {@code src} without cloning primitive array tags. Callers must discard {@code src}.
      */
     public static FastTag fromVanillaTagTakeOwnership(Tag src) {
+        return fromVanillaTag(src, false);
+    }
+
+    private static FastCompoundTag fromVanilla(CompoundTag src, boolean cloneArrays) {
+        FastCompoundTag dst = new FastCompoundTag(src.size());
+        for (Map.Entry<String, Tag> e : src.entrySet()) {
+            dst.putUnique(e.getKey(), fromVanillaTag(e.getValue(), cloneArrays));
+        }
+        return dst;
+    }
+
+    private static FastTag fromVanillaTag(Tag src, boolean cloneArrays) {
         return switch (src) {
             case EndTag ignored -> FastEndTag.INSTANCE;
             case ByteTag b -> FastByteTag.valueOf(b.value());
@@ -133,19 +115,28 @@ public final class FastNbtBridge {
             case LongTag l -> FastLongTag.valueOf(l.value());
             case FloatTag f -> FastFloatTag.ofRawBits(Float.floatToRawIntBits(f.value()));
             case DoubleTag d -> FastDoubleTag.ofRawBits(Double.doubleToRawLongBits(d.value()));
-            case ByteArrayTag ba -> FastByteArrayTag.of(ba.getAsByteArray());
+            case ByteArrayTag ba -> {
+                byte[] arr = ba.getAsByteArray();
+                yield FastByteArrayTag.of(cloneArrays ? arr.clone() : arr);
+            }
             case StringTag st -> FastStringTag.valueOf(st.value());
             case ListTag list -> {
                 int n = list.size();
                 FastListTag dst = new FastListTag(n, FastTag.TAG_END);
                 for (int i = 0; i < n; i++) {
-                    dst.add(fromVanillaTagTakeOwnership(list.get(i)));
+                    dst.add(fromVanillaTag(list.get(i), cloneArrays));
                 }
                 yield dst;
             }
-            case CompoundTag c -> fromVanillaTakeOwnership(c);
-            case IntArrayTag ia -> FastIntArrayTag.of(ia.getAsIntArray());
-            case LongArrayTag la -> FastLongArrayTag.of(la.getAsLongArray());
+            case CompoundTag c -> fromVanilla(c, cloneArrays);
+            case IntArrayTag ia -> {
+                int[] arr = ia.getAsIntArray();
+                yield FastIntArrayTag.of(cloneArrays ? arr.clone() : arr);
+            }
+            case LongArrayTag la -> {
+                long[] arr = la.getAsLongArray();
+                yield FastLongArrayTag.of(cloneArrays ? arr.clone() : arr);
+            }
             default -> throw new IllegalArgumentException("Unsupported vanilla Tag type: " + src.getClass());
         };
     }

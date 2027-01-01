@@ -42,7 +42,6 @@ public final class StandaloneDfu {
     public static final int TARGET_DATA_PACK_MINOR = 0;
     public static final String TARGET_BUILD_TIME_ISO = "2026-12-17T14:34:37+00:00";
 
-    private static volatile boolean initialized;
     private static volatile DataFixer dataFixer;
     private static volatile double initMs;
 
@@ -61,11 +60,11 @@ public final class StandaloneDfu {
      */
     public static DataFixer ensureInitialized() {
         DataFixer df = dataFixer;
-        if (initialized && df != null) {
+        if (df != null) {
             return df;
         }
         synchronized (StandaloneDfu.class) {
-            if (initialized && dataFixer != null) {
+            if (dataFixer != null) {
                 return dataFixer;
             }
             long start = System.nanoTime();
@@ -91,15 +90,10 @@ public final class StandaloneDfu {
                 SharedConstants.setVersion(version);
             }
             df = DataFixers.getDataFixer();
-            dataFixer = df;
             initMs = (System.nanoTime() - start) / 1_000_000.0;
-            initialized = true;
+            dataFixer = df;
             return df;
         }
-    }
-
-    public static DataFixer fixer() {
-        return ensureInitialized();
     }
 
     public static double initMs() {

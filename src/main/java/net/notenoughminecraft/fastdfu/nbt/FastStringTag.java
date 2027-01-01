@@ -11,9 +11,9 @@ public final class FastStringTag implements FastTag {
     public static final FastStringTag EMPTY = new FastStringTag("", new byte[0], 0, 0);
 
     private final String value;
-    private byte[] rawMutf8;
-    private int rawOff;
-    private int rawLen;
+    private final byte[] rawMutf8;
+    private final int rawOff;
+    private final int rawLen;
 
     private FastStringTag(String value, byte[] rawMutf8, int rawOff, int rawLen) {
         this.value = value;
@@ -46,18 +46,6 @@ public final class FastStringTag implements FastTag {
 
     public boolean hasCachedRawMutf8() {
         return rawMutf8 != null;
-    }
-
-    byte[] rawMutf8() {
-        return rawMutf8;
-    }
-
-    int rawOff() {
-        return rawOff;
-    }
-
-    int rawLen() {
-        return rawLen;
     }
 
     boolean matchesOwnedRaw(byte[] data, int off, int len) {

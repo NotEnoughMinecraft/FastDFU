@@ -2,10 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${ROOT_DIR}/scripts/lib/common.sh"
 MC_DIR="${FASTDFU_MC_DIR:-$ROOT_DIR/.local/mc}"
 OUT_ROOT="${FASTDFU_VANILLA_OUT_DIR:-$ROOT_DIR/.local/runs/vanilla-out}"
 TARGET_VER="26.4.1"
-JAVA_BIN="/usr/lib/jvm/java-25-openjdk-amd64/bin/java"
+JAVA_BIN="$(find_java 25)"
 XMX="4G"
 NAME=""
 ERASE_CACHE=0
@@ -101,170 +102,20 @@ EOF
 
   echo "[$run_name] running vanilla $TARGET_VER --forceUpgrade (eraseCache=$ERASE_CACHE, recreateRegionFiles=$RECREATE_REGION_FILES)..."
 
-  python3 - "$JAVA_BIN" "$XMX" "$BUNDLER_DIR" "$JAR_PATH" "$run_dir" "$TARGET_VER" "$ERASE_CACHE" "$RECREATE_REGION_FILES" "$run_port" "$TIMEOUT_SEC" "$log_path" "$meta_path" "$SEED_DIR" <<'PYEOF'
-import json
-from pathlib import Path
-import struct
-import subprocess
-import sys
-import threading
-import time
-
-(
-    java_bin,
-    xmx,
-    bundler_dir,
-    jar_path,
-    run_dir_s,
-    target_ver,
-    erase_s,
-    recreate_s,
-    port_s,
-    timeout_s,
-    log_path_s,
-    meta_path_s,
-    seed_dir_s,
-) = sys.argv[1:]
-
-run_dir = Path(run_dir_s)
-world_dir = run_dir / "world"
-log_path = Path(log_path_s)
-meta_path = Path(meta_path_s)
-erase_cache = erase_s == "1"
-recreate = recreate_s == "1"
-timeout = float(timeout_s)
-
-cmd = [
-    java_bin,
-    f"-Xmx{xmx}",
-    f"-DbundlerRepoDir={bundler_dir}",
-    "-jar",
-    jar_path,
-    "--nogui",
-    "--universe",
-    str(run_dir),
-    "--world",
-    "world",
-    "--port",
-    port_s,
-    "--forceUpgrade",
-]
-if erase_cache:
-    cmd.append("--eraseCache")
-if recreate:
-    cmd.append("--recreateRegionFiles")
-
-t_start = time.monotonic()
-t_upgrade_start = None
-t_upgrade_end = None
-t_ready = None
-ready_ev = threading.Event()
-upgrade_lines: list[str] = []
-log_lines: list[str] = []
-
-log_f = log_path.open("w", encoding="utf-8", errors="replace")
-proc = subprocess.Popen(
-    cmd,
-    cwd=str(run_dir),
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    bufsize=1,
-)
-
-def reader():
-    global t_upgrade_start, t_upgrade_end, t_ready
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        now = time.monotonic()
-        log_f.write(line)
-        log_f.flush()
-        log_lines.append(line)
-        s = line.strip()
-        if "Forcing world upgrade!" in s or "Forcing upgrade!" in s or "Upgrading all chunks" in s:
-            if t_upgrade_start is None:
-                t_upgrade_start = now
-            upgrade_lines.append(s)
-        elif "World optimizaton finished" in s or "World optimization finished" in s:
-            t_upgrade_end = now
-            upgrade_lines.append(s)
-        elif "Starting minecraft server version" in s or "Counting chunks" in s or "Upgrading " in s:
-            upgrade_lines.append(s)
-        elif "Done (" in s and ")! For help" in s:
-            t_ready = now
-            ready_ev.set()
-
-th = threading.Thread(target=reader, daemon=True)
-th.start()
-
-# Wait until either server reaches Done (and then send stop) or process exits cleanly on its own.
-deadline = t_start + timeout
-stopped_sent = False
-while proc.poll() is None:
-    if ready_ev.is_set() and not stopped_sent:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write("stop\n")
-            proc.stdin.flush()
-        except BrokenPipeError:
-            pass
-        stopped_sent = True
-    if time.monotonic() > deadline:
-        proc.kill()
-        proc.wait(timeout=10)
-        th.join(timeout=5)
-        log_f.close()
-        print(f"ERROR: timeout after {timeout}s", file=sys.stderr)
-        sys.exit(1)
-    time.sleep(0.1)
-
-proc.wait(timeout=10)
-th.join(timeout=5)
-t_end = time.monotonic()
-log_f.close()
-
-def count_chunks(wdir: Path) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for p in sorted(wdir.rglob("*.mca")):
-        rel_dir = p.parent.relative_to(wdir).as_posix()
-        data = p.read_bytes()
-        if len(data) < 4096:
-            counts.setdefault(rel_dir, 0)
-            continue
-        c = 0
-        for i in range(1024):
-            if struct.unpack_from(">I", data, i * 4)[0] != 0:
-                c += 1
-        counts[rel_dir] = counts.get(rel_dir, 0) + c
-    return counts
-
-final_counts = count_chunks(world_dir)
-meta = {
-    "seed_dir": seed_dir_s,
-    "target_version": target_ver,
-    "erase_cache": erase_cache,
-    "recreate_region_files": recreate,
-    "exit_code": proc.returncode,
-    "total_wall_ms": round((t_end - t_start) * 1000.0, 1),
-    "upgrade_phase_ms": round((t_upgrade_end - t_upgrade_start) * 1000.0, 1)
-    if (t_upgrade_start is not None and t_upgrade_end is not None)
-    else None,
-    "ready_ms": round((t_ready - t_start) * 1000.0, 1) if t_ready is not None else None,
-    "upgrade_lines": upgrade_lines,
-    "chunk_counts_by_dir": final_counts,
-    "total_mca_chunks": sum(final_counts.values()),
-    "top_level_entries": sorted(p.name for p in world_dir.iterdir()),
-}
-meta_path.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-print(
-    f"  rc={proc.returncode} total_wall={meta['total_wall_ms']:.0f} ms "
-    f"upgrade_phase={meta['upgrade_phase_ms']} ms chunks={final_counts}"
-)
-if proc.returncode != 0:
-    print("".join(log_lines[-30:]), file=sys.stderr)
-    sys.exit(proc.returncode)
-PYEOF
+  python3 "$ROOT_DIR/scripts/mc_server_util.py" upgrade \
+    --java-bin "$JAVA_BIN" \
+    --xmx "$XMX" \
+    --bundler-dir "$BUNDLER_DIR" \
+    --jar-path "$JAR_PATH" \
+    --run-dir "$run_dir" \
+    --target-ver "$TARGET_VER" \
+    --erase-cache "$ERASE_CACHE" \
+    --recreate-region-files "$RECREATE_REGION_FILES" \
+    --port "$run_port" \
+    --timeout "$TIMEOUT_SEC" \
+    --log-path "$log_path" \
+    --meta-path "$meta_path" \
+    --seed-dir "$SEED_DIR"
 }
 
 run_one "$NAME" "$PORT"

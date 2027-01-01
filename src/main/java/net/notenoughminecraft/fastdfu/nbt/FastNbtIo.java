@@ -367,20 +367,7 @@ public final class FastNbtIo {
             out.ensureCapacity(2 + strLen * 3);
             byte[] dst = out.buffer();
             int lenPos = out.size();
-            int p = lenPos + 2;
-            for (int i = 0; i < strLen; i++) {
-                int c = s.charAt(i);
-                if (c >= 0x0001 && c <= 0x007F) {
-                    dst[p++] = (byte) c;
-                } else if (c > 0x07FF) {
-                    dst[p++] = (byte) (0xE0 | ((c >>> 12) & 0x0F));
-                    dst[p++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
-                    dst[p++] = (byte) (0x80 | (c & 0x3F));
-                } else {
-                    dst[p++] = (byte) (0xC0 | ((c >>> 6) & 0x1F));
-                    dst[p++] = (byte) (0x80 | (c & 0x3F));
-                }
-            }
+            int p = encodeMutf8Chars(s, strLen, dst, lenPos + 2);
             int utflen = p - (lenPos + 2);
             dst[lenPos] = (byte) (utflen >>> 8);
             dst[lenPos + 1] = (byte) utflen;
@@ -397,28 +384,32 @@ public final class FastNbtIo {
         int p = out.size();
         dst[p++] = (byte) (utflen >>> 8);
         dst[p++] = (byte) utflen;
-        int i = 0;
         if (utflen == strLen) {
             // Pure 1-byte ASCII fast path (no 0x00 since utflen == strLen).
-            for (; i < strLen; i++) {
+            for (int i = 0; i < strLen; i++) {
                 dst[p++] = (byte) s.charAt(i);
             }
         } else {
-            for (; i < strLen; i++) {
-                int c = s.charAt(i);
-                if (c >= 0x0001 && c <= 0x007F) {
-                    dst[p++] = (byte) c;
-                } else if (c > 0x07FF) {
-                    dst[p++] = (byte) (0xE0 | ((c >>> 12) & 0x0F));
-                    dst[p++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
-                    dst[p++] = (byte) (0x80 | (c & 0x3F));
-                } else {
-                    dst[p++] = (byte) (0xC0 | ((c >>> 6) & 0x1F));
-                    dst[p++] = (byte) (0x80 | (c & 0x3F));
-                }
-            }
+            p = encodeMutf8Chars(s, strLen, dst, p);
         }
         out.advance(p - out.size());
+    }
+
+    private static int encodeMutf8Chars(String s, int strLen, byte[] dst, int p) {
+        for (int i = 0; i < strLen; i++) {
+            int c = s.charAt(i);
+            if (c >= 0x0001 && c <= 0x007F) {
+                dst[p++] = (byte) c;
+            } else if (c > 0x07FF) {
+                dst[p++] = (byte) (0xE0 | ((c >>> 12) & 0x0F));
+                dst[p++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+                dst[p++] = (byte) (0x80 | (c & 0x3F));
+            } else {
+                dst[p++] = (byte) (0xC0 | ((c >>> 6) & 0x1F));
+                dst[p++] = (byte) (0x80 | (c & 0x3F));
+            }
+        }
+        return p;
     }
 
     /**
@@ -749,6 +740,19 @@ public final class FastNbtIo {
             }
         }
 
+        private static long minListElementBytes(byte elemType, int count) {
+            long perElem = switch (elemType) {
+                case FastTag.TAG_BYTE, FastTag.TAG_COMPOUND -> 1L;
+                case FastTag.TAG_SHORT, FastTag.TAG_STRING -> 2L;
+                case FastTag.TAG_INT, FastTag.TAG_FLOAT,
+                        FastTag.TAG_BYTE_ARRAY, FastTag.TAG_INT_ARRAY, FastTag.TAG_LONG_ARRAY -> 4L;
+                case FastTag.TAG_LIST -> 5L;
+                case FastTag.TAG_LONG, FastTag.TAG_DOUBLE -> 8L;
+                default -> 1L;
+            };
+            return perElem * count;
+        }
+
         private FastListTag readList() throws IOException {
             pushDepth();
             try {
@@ -768,6 +772,7 @@ public final class FastNbtIo {
                 if (count == 0) {
                     return new FastListTag(elemType);
                 }
+                require(minListElementBytes(elemType, count));
                 FastTag[] arr = new FastTag[count];
                 byte[] d = data;
                 switch (elemType) {

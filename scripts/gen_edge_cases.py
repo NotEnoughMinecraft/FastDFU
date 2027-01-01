@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
-import os
 from pathlib import Path
 import random
 import shutil
@@ -381,12 +380,12 @@ def main() -> int:
     rng = random.Random(20260401)
     manifest: dict[str, dict] = {}
 
-    # Helper chunks
-    chunks_2111 = load_real_chunks(s2111 / "region" / "r.0.0.mca", 10)
-    chunks_2641 = load_real_chunks(s2641 / "dimensions" / "minecraft" / "overworld" / "region" / "r.0.0.mca", 6)
-    chunks_206 = load_real_chunks(s206 / "region" / "r.0.0.mca", 4)
-    chunks_204 = load_real_chunks(s204 / "region" / "r.0.0.mca", 4)
-    chunks_16 = load_real_chunks(s16 / "region" / "r.0.0.mca", 4)
+    # Helper chunks (only fetch counts actually indexed below).
+    chunks_2111 = load_real_chunks(s2111 / "region" / "r.0.0.mca", 5)
+    chunks_2641 = load_real_chunks(s2641 / "dimensions" / "minecraft" / "overworld" / "region" / "r.0.0.mca", 1)
+    chunks_206 = load_real_chunks(s206 / "region" / "r.0.0.mca", 1)
+    chunks_204 = load_real_chunks(s204 / "region" / "r.0.0.mca", 1)
+    chunks_16 = load_real_chunks(s16 / "region" / "r.0.0.mca", 2)
     chunks_12 = load_real_chunks(s12 / "region" / "r.0.0.mca", 4)
 
     # 1. codecs: all 4 compression codecs (1 gzip, 2 zlib, 3 none, 4 lz4 [both 0x20 compressed & 0x10 raw])
@@ -413,6 +412,7 @@ def main() -> int:
     manifest["codecs"] = {"base": "1.21.11", "chunks": 5, "codecs": [s[4] for s in codec_specs]}
 
     # 2. external-mcc: oversized external chunk + boundary 255-sector vs 256-sector + compressible shrink-back
+    external_limit = 255 * vd.REGION_SECTOR_BYTES
     d_mcc = out / "external-mcc"
     init_base_from_seed(s2111, d_mcc)
     mcc_entries = {}
@@ -421,7 +421,8 @@ def main() -> int:
     set_chunk_pos(doc_big_incomp, 0, 0)
     doc_big_incomp.root_value[b"fastdfu_big_incomp"] = t_byte_array(rng.randbytes(1_120_000))
     big_incomp_z = zlib.compress(encode_nbt(doc_big_incomp), level=1)
-    assert 5 + len(big_incomp_z) > 255 * 4096
+    if 5 + len(big_incomp_z) <= external_limit:
+        raise RuntimeError("expected incompressible payload to exceed 255 sectors")
     mcc_entries[(0, 0)] = (vd.COMP_ZLIB, big_incomp_z, 1700000100, True)
 
     # (1,0): compressible zeros stored as COMP_NONE > 1,044,480 B -> external now, shrinks inline when deflated
@@ -429,31 +430,37 @@ def main() -> int:
     set_chunk_pos(doc_shrink, 1, 0)
     doc_shrink.root_value[b"fastdfu_shrink_zeros"] = t_byte_array(b"\x00" * 1_100_000)
     shrink_raw = encode_nbt(doc_shrink)
-    assert 5 + len(shrink_raw) > 255 * 4096
+    if 5 + len(shrink_raw) <= external_limit:
+        raise RuntimeError("expected uncompressed shrink payload to exceed 255 sectors")
     mcc_entries[(1, 0)] = (vd.COMP_NONE, shrink_raw, 1700000101, True)
 
-    # (2,0): exact inline boundary: 5 + payload == 255 * 4096 = 1,044,480 (255 sectors exact)
+    # (2,0): exact inline boundary: 5 + payload == 255 * REGION_SECTOR_BYTES (255 sectors exact)
     doc_b_in = clone_doc(chunks_2111[2][2])
     set_chunk_pos(doc_b_in, 2, 0)
     base_len_in = len(encode_nbt(doc_b_in))
     pad_key = b"fastdfu_boundary_pad"
     # Adding key + TAG_BYTE_ARRAY header (1 + 2 + len(key) + 4) + N bytes
     hdr_cost = 1 + 2 + len(pad_key) + 4
-    need_in = (255 * 4096 - 5) - base_len_in - hdr_cost
-    assert need_in > 0
+    need_in = (external_limit - 5) - base_len_in - hdr_cost
+    if need_in <= 0:
+        raise RuntimeError(f"base chunk too large for inline boundary padding: {need_in}")
     doc_b_in.root_value[pad_key] = t_byte_array(b"\x5a" * need_in)
     raw_b_in = encode_nbt(doc_b_in)
-    assert 5 + len(raw_b_in) == 255 * 4096
+    if 5 + len(raw_b_in) != external_limit:
+        raise RuntimeError(f"inline boundary size mismatch: {5 + len(raw_b_in)} != {external_limit}")
     mcc_entries[(2, 0)] = (vd.COMP_NONE, raw_b_in, 1700000102, False)
 
-    # (3,0): exact external boundary: 5 + payload == 255 * 4096 + 1 = 1,044,481 (256 sectors -> external)
+    # (3,0): exact external boundary: 5 + payload == 255 * REGION_SECTOR_BYTES + 1 (256 sectors -> external)
     doc_b_ext = clone_doc(chunks_2111[3][2])
     set_chunk_pos(doc_b_ext, 3, 0)
     base_len_ext = len(encode_nbt(doc_b_ext))
-    need_ext = (255 * 4096 - 5 + 1) - base_len_ext - hdr_cost
+    need_ext = (external_limit - 5 + 1) - base_len_ext - hdr_cost
+    if need_ext <= 0:
+        raise RuntimeError(f"base chunk too large for external boundary padding: {need_ext}")
     doc_b_ext.root_value[pad_key] = t_byte_array(b"\xa5" * need_ext)
     raw_b_ext = encode_nbt(doc_b_ext)
-    assert 5 + len(raw_b_ext) == 255 * 4096 + 1
+    if 5 + len(raw_b_ext) != external_limit + 1:
+        raise RuntimeError(f"external boundary size mismatch: {5 + len(raw_b_ext)} != {external_limit + 1}")
     mcc_entries[(3, 0)] = (vd.COMP_NONE, raw_b_ext, 1700000103, True)
 
     write_mca(d_mcc / "region" / "r.0.0.mca", mcc_entries)
@@ -687,7 +694,7 @@ def main() -> int:
         b"DataVersion": t_int(1343),
         b"data": t_comp({b"Forced": t_long_array([])}),
     })
-    # resources.zip (valid empty zip)
+    # resources.zip (minimal valid resource pack zip with pack.mcmeta)
     with zipfile.ZipFile(d_ff / "resources.zip", "w") as zf:
         zf.writestr("pack.mcmeta", json.dumps({"pack": {"pack_format": 3, "description": "test"}}))
     # 4773 generated/minecraft/structures/
