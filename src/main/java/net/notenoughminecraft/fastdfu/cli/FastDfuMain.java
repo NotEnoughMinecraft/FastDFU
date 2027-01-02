@@ -425,7 +425,7 @@ public final class FastDfuMain {
 
     private static void printUsage() {
         System.out.printf(Locale.ROOT, """
-                Usage: FastDfuMain --world <dir> [options]
+                Usage: java -jar fastdfu-standalone.jar --world <dir> [options]
 
                 Options:
                   --world <dir>                Source world directory

@@ -47,6 +47,7 @@ public final class DfuPatchAgent {
     private static volatile boolean foldPatched;
     private static volatile boolean compPatched;
     private static volatile boolean applyPatched;
+    private static volatile boolean transformerInstalled;
     private static volatile Instrumentation instrumentation;
 
     private static final ClassDesc CD_FOLD = ClassDesc.ofInternalName(FOLD_INTERNAL);
@@ -88,6 +89,23 @@ public final class DfuPatchAgent {
         return applyPatched || isLoadedClassPatched("com.mojang.datafixers.functions.Apply");
     }
 
+    public static boolean isTransformerInstalled() {
+        return transformerInstalled;
+    }
+
+    public static boolean isPatchTarget(String binaryName) {
+        return "com.mojang.datafixers.functions.Fold".equals(binaryName)
+                || "com.mojang.datafixers.functions.Comp".equals(binaryName)
+                || "com.mojang.datafixers.functions.Apply".equals(binaryName);
+    }
+
+    public static byte[] transformClassBytes(String internalClassName, byte[] classfileBuffer) {
+        if ("false".equalsIgnoreCase(System.getProperty("fastdfu.patchDfu", "true"))) {
+            return null;
+        }
+        return transformInternal(internalClassName, classfileBuffer);
+    }
+
     private static boolean isLoadedClassPatched(String binaryName) {
         Instrumentation inst = instrumentation;
         if (inst == null) {
@@ -116,6 +134,33 @@ public final class DfuPatchAgent {
             return;
         }
         inst.addTransformer(new DfuTransformer(), false);
+        transformerInstalled = true;
+    }
+
+    private static byte[] transformInternal(String className, byte[] classfileBuffer) {
+        try {
+            if (FOLD_INTERNAL.equals(className)) {
+                byte[] patched = patchFold(classfileBuffer);
+                foldPatched = true;
+                return patched;
+            }
+            if (COMP_INTERNAL.equals(className)
+                    && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchComp", "true"))) {
+                byte[] patched = patchComp(classfileBuffer);
+                compPatched = true;
+                return patched;
+            }
+            if (APPLY_INTERNAL.equals(className)
+                    && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchApply", "true"))) {
+                byte[] patched = patchApply(classfileBuffer);
+                applyPatched = true;
+                return patched;
+            }
+        } catch (Throwable t) {
+            System.err.println("WARNING: FastDFU failed to patch " + className + ", using stock: " + t);
+            t.printStackTrace(System.err);
+        }
+        return null;
     }
 
     private static final class DfuTransformer implements ClassFileTransformer {
@@ -127,29 +172,7 @@ public final class DfuPatchAgent {
                 Class<?> classBeingRedefined,
                 ProtectionDomain protectionDomain,
                 byte[] classfileBuffer) {
-            try {
-                if (FOLD_INTERNAL.equals(className)) {
-                    byte[] patched = patchFold(classfileBuffer);
-                    foldPatched = true;
-                    return patched;
-                }
-                if (COMP_INTERNAL.equals(className)
-                        && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchComp", "true"))) {
-                    byte[] patched = patchComp(classfileBuffer);
-                    compPatched = true;
-                    return patched;
-                }
-                if (APPLY_INTERNAL.equals(className)
-                        && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchApply", "true"))) {
-                    byte[] patched = patchApply(classfileBuffer);
-                    applyPatched = true;
-                    return patched;
-                }
-            } catch (Throwable t) {
-                System.err.println("WARNING: FastDFU failed to patch " + className + ", using stock: " + t);
-                t.printStackTrace(System.err);
-            }
-            return null;
+            return transformInternal(className, classfileBuffer);
         }
     }
 

@@ -5,6 +5,7 @@ worlds/
 runs/
 fixtures/mc/
 *.jar
+!gradle/wrapper/gradle-wrapper.jar
 *.mca
 *.mcr
 *.mcc
