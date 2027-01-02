@@ -134,7 +134,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
     @Override
     public DataResult<String> getStringValue(FastTag input) {
         if (input instanceof FastStringTag s) {
-            return DataResult.success(s.value());
+            return s.asDataResult();
         }
         return NOT_A_STRING;
     }
@@ -173,8 +173,17 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         if (!(key instanceof FastStringTag s)) {
             return DataResult.error(() -> "key is not a string: " + key, map);
         }
-        FastCompoundTag output = (map instanceof FastCompoundTag c) ? c.shallowCopy() : new FastCompoundTag();
-        output.put(s.value(), value);
+        String k = s.value();
+        if (map instanceof FastCompoundTag c) {
+            if (c.get(k) == value) {
+                return DataResult.success(c);
+            }
+            FastCompoundTag output = c.shallowCopy();
+            output.put(k, value);
+            return DataResult.success(output);
+        }
+        FastCompoundTag output = new FastCompoundTag(4);
+        output.put(k, value);
         return DataResult.success(output);
     }
 
@@ -445,6 +454,9 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
     @Override
     public FastTag remove(FastTag input, String key) {
         if (input instanceof FastCompoundTag c) {
+            if (!c.containsKey(key)) {
+                return c;
+            }
             FastCompoundTag copy = c.shallowCopy();
             copy.remove(key);
             return copy;
@@ -673,6 +685,9 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
                 return DataResult.success(builder);
             }
             if (prefix instanceof FastCompoundTag c) {
+                if (builder.isEmpty()) {
+                    return DataResult.success(c);
+                }
                 FastCompoundTag out = c.shallowCopy();
                 copyInto(builder, out);
                 return DataResult.success(out);

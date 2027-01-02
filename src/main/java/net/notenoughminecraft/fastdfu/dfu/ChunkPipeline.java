@@ -11,12 +11,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.LongAdder;
 import java.util.concurrent.locks.LockSupport;
 import java.util.stream.Stream;
@@ -294,96 +297,199 @@ public final class ChunkPipeline {
         int writeTimestamp = (int) (options.epochMillis() / 1000L);
         int threads = Math.max(1, options.threads());
 
-        MutableStats entityStats = new MutableStats();
-        MutableStats poiStats = new MutableStats();
-        MutableStats regionStats = new MutableStats();
+        CategoryState[] catStates = new CategoryState[Category.values().length];
+        List<RegionTask> allTasks = new ArrayList<>();
+        for (Category category : Category.values()) {
+            List<RegionTask> tasks = collectTasks(dimensions, category, options);
+            long totalBytes = 0L;
+            for (RegionTask t : tasks) {
+                totalBytes += t.fileSize();
+            }
+            catStates[category.ordinal()] = new CategoryState(category, tasks.size(), totalBytes);
+            allTasks.addAll(tasks);
+        }
+
         AtomicLong posWarnings = new AtomicLong();
+        Object listenerLock = new Object();
 
-        double entitiesMs = 0.0;
-        double poiMs = 0.0;
-        double regionMs = 0.0;
-
-        AtomicInteger workerId = new AtomicInteger();
-        ExecutorService pool = threads > 1
-                ? Executors.newFixedThreadPool(threads, r -> {
-                    Thread t = new Thread(r, "fastdfu-worker-" + workerId.incrementAndGet());
-                    t.setDaemon(true);
-                    return t;
-                })
-                : null;
-        try {
-            // Process in vanilla category order: entities -> poi -> region (each fully parallelized
-            // with LPT scheduling across all discovered dimensions!).
+        if (threads <= 1 || allTasks.size() <= 1) {
             for (Category category : Category.values()) {
-                List<RegionTask> tasks = collectTasks(dimensions, category, options);
-                MutableStats stats = switch (category) {
-                    case ENTITIES -> entityStats;
-                    case POI -> poiStats;
-                    case REGION -> regionStats;
-                };
-                stats.regionFiles.set(tasks.size());
+                CategoryState cs = catStates[category.ordinal()];
+                if (cs.totalFiles == 0) {
+                    continue;
+                }
+                List<RegionTask> tasks = new ArrayList<>(cs.totalFiles);
+                for (RegionTask t : allTasks) {
+                    if (t.category() == category) {
+                        tasks.add(t);
+                    }
+                }
+                tasks.sort(Comparator.comparingLong(RegionTask::fileSize).reversed()
+                        .thenComparing(RegionTask::dimensionId)
+                        .thenComparingInt(RegionTask::rx)
+                        .thenComparingInt(RegionTask::rz));
                 long catStart = System.nanoTime();
-                long totalBytes = 0L;
-                if (!tasks.isEmpty()) {
-                    for (RegionTask t : tasks) {
-                        totalBytes += t.fileSize();
-                    }
-                    // LPT scheduling: heaviest .mca files first eliminates tail stragglers.
-                    tasks.sort(Comparator.comparingLong(RegionTask::fileSize).reversed()
-                            .thenComparing(RegionTask::dimensionId)
-                            .thenComparingInt(RegionTask::rx)
-                            .thenComparingInt(RegionTask::rz));
-                    CategoryProgress progress = new CategoryProgress();
-                    effectiveListener.onCategoryStart(category, tasks.size(), totalBytes);
-                    Thread ticker = startProgressTicker(
-                            effectiveListener, category, tasks.size(), totalBytes, catStart, progress);
-                    try {
-                        executeCategory(tasks, options, writeTimestamp, threads, pool, stats, posWarnings,
-                                progress, effectiveListener);
-                    } finally {
-                        if (ticker != null) {
-                            ticker.interrupt();
-                            try {
-                                ticker.join(1_000L);
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                            }
-                        }
-                    }
+                cs.startNanos.set(catStart);
+                synchronized (listenerLock) {
+                    effectiveListener.onCategoryStart(category, cs.totalFiles, cs.totalBytes);
                 }
-                double ms = (System.nanoTime() - catStart) / 1_000_000.0;
-                if (!tasks.isEmpty()) {
+                Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, category);
+                try {
+                    for (RegionTask task : tasks) {
+                        processRegion(task, options, writeTimestamp, null, cs.stats, posWarnings, cs.progress, effectiveListener);
+                        cs.remainingFiles.decrementAndGet();
+                    }
+                } finally {
+                    stopTicker(ticker);
+                }
+                long catEnd = System.nanoTime();
+                cs.endNanos.set(catEnd);
+                synchronized (listenerLock) {
                     effectiveListener.onCategoryFinish(
-                            category, tasks.size(), totalBytes, stats.chunksTotal.get(), ms / 1000.0);
-                }
-                switch (category) {
-                    case ENTITIES -> entitiesMs = ms;
-                    case POI -> poiMs = ms;
-                    case REGION -> regionMs = ms;
+                            category, cs.totalFiles, cs.totalBytes, cs.stats.chunksTotal.get(),
+                            (catEnd - catStart) / 1_000_000_000.0);
                 }
             }
-        } finally {
-            if (pool != null) {
+        } else {
+            // Unified cross-category LPT scheduling: eliminates barriers between entities/poi/region
+            // and enables cooperative tail chunk-stealing across heavy .mca files.
+            allTasks.sort(Comparator.comparingLong(ChunkPipeline::estimatedTaskWeight).reversed()
+                    .thenComparing(RegionTask::dimensionId)
+                    .thenComparingInt(t -> t.category().ordinal())
+                    .thenComparingInt(RegionTask::rx)
+                    .thenComparingInt(RegionTask::rz));
+
+            Category firstNonEmpty = null;
+            for (CategoryState cs : catStates) {
+                if (cs.totalFiles > 0) {
+                    if (firstNonEmpty == null) {
+                        firstNonEmpty = cs.category;
+                    }
+                }
+            }
+            if (firstNonEmpty != null) {
+                CategoryState firstCs = catStates[firstNonEmpty.ordinal()];
+                synchronized (listenerLock) {
+                    effectiveListener.onCategoryStart(firstNonEmpty, firstCs.totalFiles, firstCs.totalBytes);
+                }
+            }
+
+            AtomicInteger workerId = new AtomicInteger();
+            ExecutorService pool = Executors.newFixedThreadPool(threads, r -> {
+                Thread t = new Thread(r, "fastdfu-worker-" + workerId.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            });
+            Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, null);
+            try {
+                executeUnified(allTasks, catStates, options, writeTimestamp, threads, pool, posWarnings,
+                        effectiveListener, listenerLock);
+            } finally {
+                stopTicker(ticker);
                 pool.shutdownNow();
             }
         }
 
         return new PipelineResult(
                 dimensions.size(),
-                entityStats.freeze(entitiesMs),
-                poiStats.freeze(poiMs),
-                regionStats.freeze(regionMs),
+                catStates[Category.ENTITIES.ordinal()].freeze(),
+                catStates[Category.POI.ordinal()].freeze(),
+                catStates[Category.REGION.ordinal()].freeze(),
                 posWarnings.get(),
                 (System.nanoTime() - totalStart) / 1_000_000.0);
     }
 
+    private static long estimatedTaskWeight(RegionTask task) {
+        long size = Math.max(1L, task.fileSize());
+        return switch (task.category()) {
+            case ENTITIES -> size * 5L;
+            case REGION -> size;
+            case POI -> Math.max(1L, size / 16L);
+        };
+    }
+
+    private static final class CategoryState {
+        final Category category;
+        final int totalFiles;
+        final long totalBytes;
+        final AtomicInteger remainingFiles;
+        final AtomicLong startNanos = new AtomicLong();
+        final AtomicLong endNanos = new AtomicLong();
+        final MutableStats stats = new MutableStats();
+        final CategoryProgress progress = new CategoryProgress();
+
+        CategoryState(Category category, int totalFiles, long totalBytes) {
+            this.category = category;
+            this.totalFiles = totalFiles;
+            this.totalBytes = totalBytes;
+            this.remainingFiles = new AtomicInteger(totalFiles);
+            this.stats.regionFiles.set(totalFiles);
+        }
+
+        void markStarted() {
+            if (startNanos.get() == 0L) {
+                startNanos.compareAndSet(0L, System.nanoTime());
+            }
+        }
+
+        void markFileDone(long fileSize, AtomicInteger remainingTotal, ProgressListener listener, Object listenerLock) {
+            progress.completedFileBytes.add(fileSize);
+            progress.doneFiles.incrementAndGet();
+            remainingTotal.decrementAndGet();
+            if (remainingFiles.decrementAndGet() == 0) {
+                long end = System.nanoTime();
+                endNanos.set(end);
+                long start = startNanos.get();
+                double elapsedSec = start > 0L ? (end - start) / 1_000_000_000.0 : 0.0;
+                synchronized (listenerLock) {
+                    listener.onCategoryFinish(category, totalFiles, totalBytes, stats.chunksTotal.get(), elapsedSec);
+                }
+            }
+        }
+
+        CategoryStats freeze() {
+            long start = startNanos.get();
+            long end = endNanos.get();
+            double ms = (start > 0L && end >= start) ? (end - start) / 1_000_000.0 : 0.0;
+            return stats.freeze(ms);
+        }
+    }
+
+    private static final class ActiveRegion {
+        final RegionTask task;
+        final CategoryState cs;
+        List<McaFile.ChunkSlot> slots;
+        final int count;
+        ChunkOutcome[] outcomes;
+        final AtomicInteger nextChunk = new AtomicInteger();
+        final AtomicInteger remainingChunks;
+
+        ActiveRegion(RegionTask task, CategoryState cs, List<McaFile.ChunkSlot> slots) {
+            this.task = task;
+            this.cs = cs;
+            this.slots = slots;
+            this.count = slots.size();
+            this.outcomes = new ChunkOutcome[count];
+            this.remainingChunks = new AtomicInteger(count);
+        }
+    }
+
+    private static void stopTicker(Thread ticker) {
+        if (ticker != null) {
+            ticker.interrupt();
+            try {
+                ticker.join(1_000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
     private static Thread startProgressTicker(
             ProgressListener listener,
-            Category category,
-            int totalFiles,
-            long totalBytes,
-            long catStartNanos,
-            CategoryProgress progress) {
+            Object listenerLock,
+            CategoryState[] catStates,
+            Category fixedCategory) {
         if (listener == ProgressListener.NONE) {
             return null;
         }
@@ -394,15 +500,37 @@ public final class ChunkPipeline {
                 if (Thread.currentThread().isInterrupted()) {
                     break;
                 }
-                double elapsedSec = (System.nanoTime() - catStartNanos) / 1_000_000_000.0;
-                listener.onCategoryProgress(
-                        category,
-                        progress.doneFiles.get(),
-                        totalFiles,
-                        progress.effectiveDoneBytes(totalBytes),
-                        totalBytes,
-                        progress.doneChunks.sum(),
-                        elapsedSec);
+                CategoryState active = null;
+                if (fixedCategory != null) {
+                    active = catStates[fixedCategory.ordinal()];
+                } else {
+                    for (CategoryState cs : catStates) {
+                        if (cs.totalFiles > 0 && cs.remainingFiles.get() > 0 && cs.startNanos.get() > 0L) {
+                            active = cs;
+                            break;
+                        }
+                    }
+                }
+                if (active == null) {
+                    continue;
+                }
+                long start = active.startNanos.get();
+                if (start <= 0L || active.remainingFiles.get() <= 0) {
+                    continue;
+                }
+                double elapsedSec = (System.nanoTime() - start) / 1_000_000_000.0;
+                synchronized (listenerLock) {
+                    if (active.remainingFiles.get() > 0) {
+                        listener.onCategoryProgress(
+                                active.category,
+                                active.progress.doneFiles.get(),
+                                active.totalFiles,
+                                active.progress.effectiveDoneBytes(active.totalBytes),
+                                active.totalBytes,
+                                active.progress.doneChunks.sum(),
+                                elapsedSec);
+                    }
+                }
             }
         }, "fastdfu-progress");
         ticker.setDaemon(true);
@@ -447,64 +575,133 @@ public final class ChunkPipeline {
         return tasks;
     }
 
-    private static void executeCategory(
-            List<RegionTask> tasks,
+    private static void executeUnified(
+            List<RegionTask> allTasks,
+            CategoryState[] catStates,
             Options options,
             int writeTimestamp,
             int threads,
             ExecutorService pool,
-            MutableStats stats,
             AtomicLong posWarnings,
-            CategoryProgress progress,
-            ProgressListener listener) throws IOException {
-        if (pool == null || threads <= 1) {
-            for (RegionTask task : tasks) {
-                processRegion(task, options, writeTimestamp, null, stats, posWarnings, progress, listener);
-            }
-            return;
+            ProgressListener listener,
+            Object listenerLock) throws IOException {
+        int totalTasks = allTasks.size();
+        int workers = Math.min(threads, totalTasks > 0 ? totalTasks : 1);
+        if (totalTasks < threads) {
+            // Fewer files than cores: let all workers participate in chunk-stealing.
+            workers = threads;
         }
+        AtomicInteger nextRegion = new AtomicInteger();
+        AtomicInteger remainingTotal = new AtomicInteger(totalTasks);
+        ConcurrentLinkedQueue<ActiveRegion> activeRegions = new ConcurrentLinkedQueue<>();
+        AtomicReference<Throwable> firstError = new AtomicReference<>();
 
-        if (tasks.size() < threads * 2) {
-            // Few large region files: parallelize chunks inside each region so all cores stay busy.
-            for (RegionTask task : tasks) {
-                processRegion(task, options, writeTimestamp, pool, stats, posWarnings, progress, listener);
-            }
-            return;
-        }
-
-        // Many region files: dynamic work-stealing across LPT-sorted regions.
-        runIndexed(pool, threads, tasks.size(), idx ->
-                processRegion(tasks.get(idx), options, writeTimestamp, null, stats, posWarnings, progress, listener));
-    }
-
-    @FunctionalInterface
-    private interface IndexedTask {
-        void run(int index) throws IOException;
-    }
-
-    private static void runIndexed(
-            ExecutorService pool, int workers, int count, IndexedTask body) throws IOException {
-        AtomicInteger nextIndex = new AtomicInteger();
         List<Callable<Void>> jobs = new ArrayList<>(workers);
         for (int w = 0; w < workers; w++) {
             jobs.add(() -> {
-                while (true) {
-                    int idx = nextIndex.getAndIncrement();
-                    if (idx >= count) {
-                        return null;
+                try {
+                    while (firstError.get() == null) {
+                        int rIdx = nextRegion.getAndIncrement();
+                        if (rIdx < totalTasks) {
+                            RegionTask task = allTasks.get(rIdx);
+                            CategoryState cs = catStates[task.category().ordinal()];
+                            cs.markStarted();
+                            cs.stats.bytesRead.addAndGet(task.fileSize());
+                            McaFile mca = McaFile.read(task.mcaPath(), task.rx(), task.rz());
+                            List<McaFile.ChunkSlot> slots = mca.presentChunks();
+                            if (slots.isEmpty()) {
+                                // Vanilla skips region files with 0 valid chunks even with --recreateRegionFiles.
+                                cs.markFileDone(task.fileSize(), remainingTotal, listener, listenerLock);
+                                continue;
+                            }
+                            cs.stats.chunksTotal.addAndGet(slots.size());
+                            ActiveRegion ar = new ActiveRegion(task, cs, slots);
+                            activeRegions.add(ar);
+                            drainActiveRegion(ar, activeRegions, options, writeTimestamp, posWarnings,
+                                    remainingTotal, firstError, listener, listenerLock);
+                            continue;
+                        }
+                        if (remainingTotal.get() <= 0) {
+                            return null;
+                        }
+                        boolean didWork = false;
+                        for (ActiveRegion ar : activeRegions) {
+                            if (firstError.get() != null) {
+                                return null;
+                            }
+                            if (ar.nextChunk.get() < ar.count) {
+                                didWork = true;
+                                drainActiveRegion(ar, activeRegions, options, writeTimestamp, posWarnings,
+                                        remainingTotal, firstError, listener, listenerLock);
+                                break;
+                            }
+                        }
+                        if (!didWork) {
+                            if (remainingTotal.get() <= 0) {
+                                return null;
+                            }
+                            LockSupport.parkNanos(200_000L);
+                        }
                     }
-                    body.run(idx);
+                    return null;
+                } catch (Throwable t) {
+                    firstError.compareAndSet(null, t);
+                    return null;
                 }
             });
         }
         runAll(pool, jobs);
+        Throwable err = firstError.get();
+        if (err != null) {
+            if (err instanceof IOException ioe) {
+                throw ioe;
+            }
+            if (err instanceof RuntimeException re) {
+                throw re;
+            }
+            if (err instanceof Error e) {
+                throw e;
+            }
+            throw new IOException("Worker execution failed", err);
+        }
+    }
+
+    private static void drainActiveRegion(
+            ActiveRegion ar,
+            ConcurrentLinkedQueue<ActiveRegion> activeRegions,
+            Options options,
+            int writeTimestamp,
+            AtomicLong posWarnings,
+            AtomicInteger remainingTotal,
+            AtomicReference<Throwable> firstError,
+            ProgressListener listener,
+            Object listenerLock) throws IOException {
+        while (firstError.get() == null) {
+            int i = ar.nextChunk.getAndIncrement();
+            if (i >= ar.count) {
+                return;
+            }
+            ar.outcomes[i] = processChunk(ar.task, ar.slots.get(i), options, writeTimestamp, listener);
+            ar.cs.progress.doneChunks.increment();
+            if (ar.remainingChunks.decrementAndGet() == 0) {
+                activeRegions.remove(ar);
+                try {
+                    finalizeRegion(ar.task, ar.slots, ar.outcomes, options, ar.cs.stats, posWarnings);
+                } finally {
+                    ar.outcomes = null;
+                    ar.slots = null;
+                    ar.cs.markFileDone(ar.task.fileSize(), remainingTotal, listener, listenerLock);
+                }
+                return;
+            }
+        }
     }
 
     private static void processRegion(
             RegionTask task,
             Options options,
             int writeTimestamp,
-            ExecutorService chunkPool,
+            ExecutorService unusedChunkPool,
             MutableStats stats,
             AtomicLong posWarnings,
             CategoryProgress progress,
@@ -522,96 +719,90 @@ public final class ChunkPipeline {
             stats.chunksTotal.addAndGet(count);
 
             ChunkOutcome[] outcomes = new ChunkOutcome[count];
-            if (chunkPool != null && count >= 16) {
-                progress.activeFileDoneChunks.reset();
-                progress.activeFileTotalChunks.set(count);
-                progress.activeFileBytes.set(task.fileSize());
-                try {
-                    runIndexed(chunkPool, Math.min(options.threads(), count), count, i -> {
-                        outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp, listener);
-                        progress.activeFileDoneChunks.increment();
-                        progress.doneChunks.increment();
-                    });
-                } finally {
-                    progress.activeFileTotalChunks.set(0L);
-                    progress.activeFileBytes.set(0L);
-                    progress.activeFileDoneChunks.reset();
-                }
-            } else {
-                for (int i = 0; i < count; i++) {
-                    outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp, listener);
-                }
-                progress.doneChunks.add(count);
-            }
-
-            boolean anyModified = false;
-            long converted = 0;
-            long skipped = 0;
-            long poiPatched = 0;
-            long fastPath = 0;
-            long fastPathBailouts = 0;
-            long legacyMerged = 0;
-            long warnings = 0;
-            List<McaFile.EncodedChunk> encodedList = new ArrayList<>(count);
-            Set<Long> staleMccKeys = null;
-
             for (int i = 0; i < count; i++) {
-                McaFile.ChunkSlot slot = slots.get(i);
-                ChunkOutcome outcome = outcomes[i];
-                encodedList.add(outcome.encoded());
-                if (slot.external() && !outcome.encoded().isExternal()) {
-                    if (staleMccKeys == null) {
-                        staleMccKeys = new HashSet<>();
-                    }
-                    staleMccKeys.add(McaFile.packChunkKey(slot.chunkX(), slot.chunkZ()));
-                }
-                if (outcome.modified()) {
-                    anyModified = true;
-                    converted++;
-                } else {
-                    skipped++;
-                }
-                if (outcome.poiPatched()) {
-                    poiPatched++;
-                }
-                if (outcome.fastPath()) {
-                    fastPath++;
-                }
-                if (outcome.fastPathBailout()) {
-                    fastPathBailouts++;
-                }
-                if (outcome.legacyMerged()) {
-                    legacyMerged++;
-                }
-                if (outcome.posWarning()) {
-                    warnings++;
-                }
+                outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp, listener);
             }
+            progress.doneChunks.add(count);
 
-            stats.chunksConverted.addAndGet(converted);
-            stats.chunksSkipped.addAndGet(skipped);
-            stats.chunksPoiPatched.addAndGet(poiPatched);
-            stats.chunksFastPath.addAndGet(fastPath);
-            stats.chunksFastPathBailouts.addAndGet(fastPathBailouts);
-            stats.chunksLegacyMerged.addAndGet(legacyMerged);
-            if (warnings > 0) {
-                posWarnings.addAndGet(warnings);
-            }
-
-            if (anyModified || options.recreateRegionFiles()) {
-                McaFile.writeAll(task.mcaPath(), task.rx(), task.rz(), encodedList, staleMccKeys);
-                stats.regionFilesWritten.incrementAndGet();
-                long written = Files.size(task.mcaPath());
-                for (McaFile.EncodedChunk ec : encodedList) {
-                    if (ec.isExternal()) {
-                        written += ec.payloadLength();
-                    }
-                }
-                stats.bytesWritten.addAndGet(written);
-            }
+            finalizeRegion(task, slots, outcomes, options, stats, posWarnings);
         } finally {
             progress.completedFileBytes.add(task.fileSize());
             progress.doneFiles.incrementAndGet();
+        }
+    }
+
+    private static void finalizeRegion(
+            RegionTask task,
+            List<McaFile.ChunkSlot> slots,
+            ChunkOutcome[] outcomes,
+            Options options,
+            MutableStats stats,
+            AtomicLong posWarnings) throws IOException {
+        int count = slots.size();
+        boolean anyModified = false;
+        long converted = 0;
+        long skipped = 0;
+        long poiPatched = 0;
+        long fastPath = 0;
+        long fastPathBailouts = 0;
+        long legacyMerged = 0;
+        long warnings = 0;
+        List<McaFile.EncodedChunk> encodedList = new ArrayList<>(count);
+        Set<Long> staleMccKeys = null;
+
+        for (int i = 0; i < count; i++) {
+            McaFile.ChunkSlot slot = slots.get(i);
+            ChunkOutcome outcome = outcomes[i];
+            encodedList.add(outcome.encoded());
+            if (slot.external() && !outcome.encoded().isExternal()) {
+                if (staleMccKeys == null) {
+                    staleMccKeys = new HashSet<>();
+                }
+                staleMccKeys.add(McaFile.packChunkKey(slot.chunkX(), slot.chunkZ()));
+            }
+            if (outcome.modified()) {
+                anyModified = true;
+                converted++;
+            } else {
+                skipped++;
+            }
+            if (outcome.poiPatched()) {
+                poiPatched++;
+            }
+            if (outcome.fastPath()) {
+                fastPath++;
+            }
+            if (outcome.fastPathBailout()) {
+                fastPathBailouts++;
+            }
+            if (outcome.legacyMerged()) {
+                legacyMerged++;
+            }
+            if (outcome.posWarning()) {
+                warnings++;
+            }
+        }
+
+        stats.chunksConverted.addAndGet(converted);
+        stats.chunksSkipped.addAndGet(skipped);
+        stats.chunksPoiPatched.addAndGet(poiPatched);
+        stats.chunksFastPath.addAndGet(fastPath);
+        stats.chunksFastPathBailouts.addAndGet(fastPathBailouts);
+        stats.chunksLegacyMerged.addAndGet(legacyMerged);
+        if (warnings > 0) {
+            posWarnings.addAndGet(warnings);
+        }
+
+        if (anyModified || options.recreateRegionFiles()) {
+            McaFile.writeAll(task.mcaPath(), task.rx(), task.rz(), encodedList, staleMccKeys);
+            stats.regionFilesWritten.incrementAndGet();
+            long written = Files.size(task.mcaPath());
+            for (McaFile.EncodedChunk ec : encodedList) {
+                if (ec.isExternal()) {
+                    written += ec.payloadLength();
+                }
+            }
+            stats.bytesWritten.addAndGet(written);
         }
     }
 

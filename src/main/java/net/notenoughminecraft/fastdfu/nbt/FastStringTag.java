@@ -14,6 +14,7 @@ public final class FastStringTag implements FastTag {
     private final byte[] rawMutf8;
     private final int rawOff;
     private final int rawLen;
+    private com.mojang.serialization.DataResult<String> cachedDataResult;
 
     private FastStringTag(String value, byte[] rawMutf8, int rawOff, int rawLen) {
         this.value = value;
@@ -42,6 +43,15 @@ public final class FastStringTag implements FastTag {
 
     public String value() {
         return value;
+    }
+
+    com.mojang.serialization.DataResult<String> asDataResult() {
+        com.mojang.serialization.DataResult<String> r = cachedDataResult;
+        if (r == null) {
+            r = com.mojang.serialization.DataResult.success(value);
+            cachedDataResult = r;
+        }
+        return r;
     }
 
     public boolean hasCachedRawMutf8() {

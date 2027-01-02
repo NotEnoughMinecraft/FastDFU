@@ -168,17 +168,96 @@ final class FastKeyCache {
             "pickles",
             "eggs",
             "bites",
-            "cauldron"
+            "cauldron",
+            // Common entity / item / block-entity keys (1.17.1+ & Greenfield-like dense worlds)
+            "CustomName",
+            "ArmorItems",
+            "HandItems",
+            "ArmorDropChances",
+            "HandDropChances",
+            "Passengers",
+            "Brain",
+            "memories",
+            "Tags",
+            "Fire",
+            "Air",
+            "Health",
+            "FallDistance",
+            "OnGround",
+            "PortalCooldown",
+            "DeathTime",
+            "HurtTime",
+            "AbsorptionAmount",
+            "PersistenceRequired",
+            "CanPickUpLoot",
+            "LeftHanded",
+            "Item",
+            "Count",
+            "tag",
+            "Damage",
+            "Enchantments",
+            "AttributeModifiers",
+            "RepairCost",
+            "Unbreakable",
+            "display",
+            "Lore",
+            "Facing",
+            "TileX",
+            "TileY",
+            "TileZ",
+            "ItemRotation",
+            "ItemDropChance",
+            "Fixed",
+            "Invisible",
+            "Motive",
+            "Small",
+            "NoBasePlate",
+            "ShowArms",
+            "Pose",
+            "Marker",
+            "DisabledSlots",
+            "NoGravity",
+            "Silent",
+            "Glowing",
+            "Age",
+            "Variant",
+            "Color",
+            "Owner",
+            "ActiveEffects",
+            "Amplifier",
+            "Duration",
+            "Ambient",
+            "ShowParticles",
+            "ShowIcon",
+            "Potion",
+            "VillagerData",
+            "Offers",
+            "Recipes",
+            "buy",
+            "buyB",
+            "sell",
+            "uses",
+            "maxUses",
+            "xp",
+            "priceMultiplier",
+            "demand",
+            "specialPrice",
+            "rewardExp",
+            "profession",
+            "BlockState",
+            "block_state",
+            "CustomModelData"
     };
 
-    private static final int TABLE_SIZE = 512; // Power of 2, > 3x entries for minimal probing.
+    private static final int TABLE_SIZE = 1024; // Power of 2, > 3x entries for minimal probing.
     private static final int TABLE_MASK = TABLE_SIZE - 1;
     private static final String[] BYTE_TABLE_KEYS = new String[TABLE_SIZE];
     private static final byte[][] BYTE_TABLE_RAW = new byte[TABLE_SIZE][];
     private static final String[] ID_TABLE_KEYS = new String[TABLE_SIZE];
     private static final byte[][] ID_TABLE_HEADERS = new byte[TABLE_SIZE][];
-    private static final HashMap<String, byte[]> HEADER_BY_KEY = new HashMap<>(256);
-    private static final HashMap<String, FastStringTag> TAG_BY_KEY = new HashMap<>(256);
+    private static final FastStringTag[] ID_TABLE_TAGS = new FastStringTag[TABLE_SIZE];
+    private static final HashMap<String, byte[]> HEADER_BY_KEY = new HashMap<>(512);
+    private static final HashMap<String, FastStringTag> TAG_BY_KEY = new HashMap<>(512);
 
     static {
         for (String key : COMMON_KEYS) {
@@ -209,6 +288,7 @@ final class FastKeyCache {
             }
             ID_TABLE_KEYS[idSlot] = key;
             ID_TABLE_HEADERS[idSlot] = header;
+            ID_TABLE_TAGS[idSlot] = cachedTag;
         }
     }
 
@@ -262,10 +342,21 @@ final class FastKeyCache {
 
     /**
      * Returns a cached {@link FastStringTag} for common keys, avoiding allocation in {@link FastNbtOps}.
+     * Uses an open-addressed identity probe first for canonical keys from {@link #lookup}.
      */
     static FastStringTag getStringTag(String key) {
-        FastStringTag cached = TAG_BY_KEY.get(key);
-        return cached != null ? cached : FastStringTag.valueOf(key);
+        int idSlot = System.identityHashCode(key) & TABLE_MASK;
+        while (true) {
+            String candidate = ID_TABLE_KEYS[idSlot];
+            if (candidate == null) {
+                FastStringTag cached = TAG_BY_KEY.get(key);
+                return cached != null ? cached : FastStringTag.valueOf(key);
+            }
+            if (candidate == key) {
+                return ID_TABLE_TAGS[idSlot];
+            }
+            idSlot = (idSlot + 1) & TABLE_MASK;
+        }
     }
 
     private static boolean bytesEqual(byte[] raw, byte[] data, int off, int len) {

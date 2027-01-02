@@ -648,6 +648,8 @@ public final class RegionCodec {
                 "/usr/lib/x86_64-linux-gnu/libdeflate.so.0",
                 "libdeflate.so.0",
                 System.mapLibraryName("deflate"),
+                "libdeflate.dll",
+                "libdeflate-0.dll",
                 "libdeflate.so"
             };
             for (String candidate : candidates) {

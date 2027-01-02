@@ -354,14 +354,18 @@ public final class FastCompoundTag implements FastTag {
     }
 
     private int indexOf(String key) {
-        if (keys == null || size == 0) {
-            return -1;
-        }
         String[] k = keys;
         int n = size;
+        if (k == null || n == 0) {
+            return -1;
+        }
         for (int i = 0; i < n; i++) {
-            String ki = k[i];
-            if (ki == key || ki.equals(key)) {
+            if (k[i] == key) {
+                return i;
+            }
+        }
+        for (int i = 0; i < n; i++) {
+            if (k[i].equals(key)) {
                 return i;
             }
         }
