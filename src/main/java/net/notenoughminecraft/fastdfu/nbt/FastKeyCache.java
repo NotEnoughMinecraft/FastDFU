@@ -295,12 +295,35 @@ final class FastKeyCache {
     private FastKeyCache() {}
 
     static int hashBytes(byte[] data, int off, int len) {
-        int h = 0;
-        int end = off + len;
-        for (int i = off; i < end; i++) {
-            h = 31 * h + (data[i] & 0xFF);
+        if (len == 0) {
+            return 0;
         }
-        return h;
+        int h;
+        if (len == 1) {
+            h = (data[off] & 0xFF) ^ 0x9E3779B1;
+        } else if (len < 4) {
+            h = ((data[off] & 0xFF)
+                    | ((data[off + 1] & 0xFF) << 8)
+                    | ((data[off + len - 1] & 0xFF) << 16))
+                    ^ (len * 0x9E3779B1);
+        } else {
+            int end = off + len;
+            int mid = off + (len >>> 1);
+            int a = (data[off] & 0xFF)
+                    | ((data[off + 1] & 0xFF) << 8)
+                    | ((data[off + 2] & 0xFF) << 16)
+                    | ((data[off + 3] & 0xFF) << 24);
+            int c = (data[end - 4] & 0xFF)
+                    | ((data[end - 3] & 0xFF) << 8)
+                    | ((data[end - 2] & 0xFF) << 16)
+                    | ((data[end - 1] & 0xFF) << 24);
+            int d = (data[mid - 2] & 0xFF)
+                    | ((data[mid - 1] & 0xFF) << 8)
+                    | ((data[mid] & 0xFF) << 16)
+                    | ((data[mid + 1] & 0xFF) << 24);
+            h = (a * 0x9E3779B1) ^ (c * 0x85EBCA6B) ^ (d * 0xC2B2AE35) ^ len;
+        }
+        return h ^ (h >>> 16);
     }
 
     /**

@@ -105,21 +105,27 @@ public final class FastDfuMain {
                 fileFix.fileFixesRan(),
                 fileFix.legacyStructures().totalAffectedChunks()));
 
+        boolean split3700Enabled = ChunkPipeline.isSplit3700Enabled();
         boolean split3839Enabled = ChunkPipeline.isSplit3839Enabled();
+        boolean useSplit3700 = allowFastPath
+                && split3700Enabled
+                && cfg.fastNbtOpsMode != ChunkPipeline.FastNbtOpsMode.FALSE
+                && StandaloneDfu.TARGET_WORLD_VERSION == net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_4.TARGET_VERSION;
         boolean useSplit3839 = allowFastPath
                 && split3839Enabled
                 && cfg.fastNbtOpsMode != ChunkPipeline.FastNbtOpsMode.FALSE
                 && StandaloneDfu.TARGET_WORLD_VERSION == net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.TO_VERSION;
 
         // Single-threaded DFU init & prewarm ONLY when chunk DFU is expected BEFORE parallel fanout.
-        // For 1.20.6 (3839), FastPath1_20_6 handles ~100% of chunks zero-DFU and any rare bailout
-        // warms lazily under lock-striped StandaloneDfu.prewarmIfNeeded().
+        // For 1.20.6 (3839) and 1.20.4 (3700 with split3700), direct fast paths handle chunks
+        // zero-DFU and any rare bailout warms lazily under lock-striped StandaloneDfu.prewarmIfNeeded().
         long prewarmStart = System.nanoTime();
         boolean needsDfu = !allowFastPath
                 || (fileFix.initialDataVersion() >= 0
                 && fileFix.initialDataVersion() < StandaloneDfu.TARGET_WORLD_VERSION
                 && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11.FROM_VERSION
-                && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.FROM_VERSION);
+                && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.FROM_VERSION
+                && (!useSplit3700 || fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_4.SOURCE_VERSION));
         if (needsDfu) {
             ProgressLogger.log("Initializing Mojang DFU (from DataVersion=" + fileFix.initialDataVersion() + ")...");
             StandaloneDfu.ensureInitialized();
@@ -159,6 +165,7 @@ public final class FastDfuMain {
 
             Set<Integer> nbtTo1452 = new HashSet<>();
             Set<Integer> nbtToTarget = new HashSet<>();
+            Set<Integer> fastTo3700 = new HashSet<>();
             Set<Integer> fastTo3839 = new HashSet<>();
             Set<Integer> fastToTarget = new HashSet<>();
             boolean activeSplit1452 = cfg.split1452 && allowFastPath
@@ -170,7 +177,8 @@ public final class FastDfuMain {
                 }
                 if (allowFastPath
                         && (v == net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11.FROM_VERSION
-                        || v == net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.FROM_VERSION)) {
+                        || v == net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.FROM_VERSION
+                        || (useSplit3700 && v == net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_4.SOURCE_VERSION))) {
                     continue;
                 }
                 if (activeSplit1452 && v < StandaloneDfu.FAST_NBTOPS_MIN_VERSION) {
@@ -182,6 +190,8 @@ public final class FastDfuMain {
                         && v >= StandaloneDfu.FAST_NBTOPS_MIN_VERSION);
                 if (!useFast) {
                     nbtToTarget.add(v);
+                } else if (useSplit3700 && v < ChunkPipeline.SPLIT_3700_VERSION) {
+                    fastTo3700.add(v);
                 } else if (useSplit3839 && v < ChunkPipeline.SPLIT_3839_VERSION) {
                     fastTo3839.add(v);
                 } else {
@@ -208,6 +218,9 @@ public final class FastDfuMain {
             }
             if (!fastTo3839.isEmpty()) {
                 StandaloneDfu.prewarmChunkAndEntityTypes(fastTo3839, ChunkPipeline.SPLIT_3839_VERSION, true);
+            }
+            if (!fastTo3700.isEmpty()) {
+                StandaloneDfu.prewarmChunkAndEntityTypes(fastTo3700, ChunkPipeline.SPLIT_3700_VERSION, true);
             }
         }
         double initMs = StandaloneDfu.initMs();
@@ -237,10 +250,10 @@ public final class FastDfuMain {
 
         double totalMs = (System.nanoTime() - wallStart) / 1_000_000.0;
         long peakRssBytes = readPeakRssBytes();
-        printSummary(cfg, split3839Enabled, workDir, fileFix, result, copyMs, initMs, prewarmMs, totalMs, peakRssBytes);
+        printSummary(cfg, split3700Enabled, split3839Enabled, workDir, fileFix, result, copyMs, initMs, prewarmMs, totalMs, peakRssBytes);
 
         if (cfg.statsPath != null) {
-            writeStatsJson(cfg, split3839Enabled, workDir, fileFix, result, copyMs, initMs, prewarmMs, totalMs, peakRssBytes);
+            writeStatsJson(cfg, split3700Enabled, split3839Enabled, workDir, fileFix, result, copyMs, initMs, prewarmMs, totalMs, peakRssBytes);
         }
     }
 
@@ -328,6 +341,7 @@ public final class FastDfuMain {
 
     private static void printSummary(
             Config cfg,
+            boolean split3700Enabled,
             boolean split3839Enabled,
             Path workDir,
             FastFileFixer.FileFixResult fileFix,
@@ -340,7 +354,7 @@ public final class FastDfuMain {
         ThroughputMetrics m = ThroughputMetrics.compute(r, totalMs);
 
         System.out.printf(Locale.ROOT,
-                "FastDFU -> %s (%d) | mode=%s threads=%d deflate=%d compression=%s fastNbtOps=%s split1452=%s split3839=%s dfuPatched=%s/%s/%s libdeflate=%s%n",
+                "FastDFU -> %s (%d) | mode=%s threads=%d deflate=%d compression=%s fastNbtOps=%s split1452=%s split3700=%s split3839=%s dfuPatched=%s/%s/%s libdeflate=%s%n",
                 StandaloneDfu.TARGET_VERSION_NAME,
                 StandaloneDfu.TARGET_WORLD_VERSION,
                 cfg.mode.name().toLowerCase(Locale.ROOT),
@@ -349,6 +363,7 @@ public final class FastDfuMain {
                 cfg.compression.name().toLowerCase(Locale.ROOT),
                 cfg.fastNbtOpsMode.name().toLowerCase(Locale.ROOT),
                 cfg.split1452,
+                split3700Enabled,
                 split3839Enabled,
                 DfuPatchAgent.isFoldPatched(),
                 DfuPatchAgent.isCompPatched(),
@@ -379,6 +394,7 @@ public final class FastDfuMain {
 
     private static void writeStatsJson(
             Config cfg,
+            boolean split3700Enabled,
             boolean split3839Enabled,
             Path workDir,
             FastFileFixer.FileFixResult fileFix,
@@ -406,6 +422,7 @@ public final class FastDfuMain {
         appendField(sb, 2, "recreateRegionFiles", cfg.recreateRegionFiles, true);
         appendField(sb, 2, "fastNbtOpsMode", jsonString(cfg.fastNbtOpsMode.name().toLowerCase(Locale.ROOT)), true);
         appendField(sb, 2, "split1452", cfg.split1452, true);
+        appendField(sb, 2, "split3700", split3700Enabled, true);
         appendField(sb, 2, "split3839", split3839Enabled, true);
         appendField(sb, 2, "foldPatched", DfuPatchAgent.isFoldPatched(), true);
         appendField(sb, 2, "compPatched", DfuPatchAgent.isCompPatched(), true);

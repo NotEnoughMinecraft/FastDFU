@@ -9,6 +9,8 @@ import java.util.Objects;
  */
 public final class FastStringTag implements FastTag {
     public static final FastStringTag EMPTY = new FastStringTag("", new byte[0], 0, 0);
+    static final com.mojang.serialization.DataResult<FastTag> EMPTY_TAG_RESULT =
+            com.mojang.serialization.DataResult.success(EMPTY);
 
     private final String value;
     private final byte[] rawMutf8;

@@ -1,11 +1,14 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import com.mojang.serialization.DataResult;
+
 /**
  * Immutable {@code TAG_Double} (ID 6) preserving exact IEEE-754 raw bits
  * (distinguishes {@code -0.0d} from {@code +0.0d} and preserves NaN payloads).
  */
 public final class FastDoubleTag implements FastNumericTag {
     public static final FastDoubleTag ZERO = new FastDoubleTag(0L);
+    static final DataResult<FastTag> ZERO_RESULT = DataResult.success(ZERO);
 
     private final long rawBits;
 

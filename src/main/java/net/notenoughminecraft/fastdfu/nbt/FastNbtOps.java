@@ -4,6 +4,7 @@ import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.DynamicOps;
 import com.mojang.serialization.Lifecycle;
+import com.mojang.serialization.ListBuilder;
 import com.mojang.serialization.MapLike;
 import com.mojang.serialization.RecordBuilder;
 import it.unimi.dsi.fastutil.bytes.ByteArrayList;
@@ -216,6 +217,27 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
     }
 
     @Override
+    public DataResult<FastTag> mergeToPrimitive(FastTag prefix, FastTag value) {
+        if (prefix != FastEndTag.INSTANCE) {
+            return DynamicOps.super.mergeToPrimitive(prefix, value);
+        }
+        return cachedTagDataResult(value);
+    }
+
+    private static DataResult<FastTag> cachedTagDataResult(FastTag value) {
+        return switch (value) {
+            case FastByteTag b -> b.asTagDataResult();
+            case FastShortTag s -> s.asTagDataResult();
+            case FastIntTag i -> i.asTagDataResult();
+            case FastLongTag l -> l.asTagDataResult();
+            case FastFloatTag f -> f == FastFloatTag.ZERO ? FastFloatTag.ZERO_RESULT : DataResult.success(f);
+            case FastDoubleTag d -> d == FastDoubleTag.ZERO ? FastDoubleTag.ZERO_RESULT : DataResult.success(d);
+            case FastStringTag st -> st == FastStringTag.EMPTY ? FastStringTag.EMPTY_TAG_RESULT : DataResult.success(st);
+            default -> DataResult.success(value);
+        };
+    }
+
+    @Override
     public DataResult<FastTag> mergeToMap(FastTag map, MapLike<FastTag> values) {
         if (!isMapOrEmpty(map)) {
             return DataResult.error(() -> "mergeToMap called with not a map: " + map, map);
@@ -223,9 +245,8 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         if ((Object) values == MapLike.EMPTY) {
             return DataResult.success(map == empty() ? emptyMap() : map);
         }
-        // Fast path when merging a FastMapLike directly (no Stream/Pair allocations).
-        if (values instanceof FastMapLike fml) {
-            FastCompoundTag src = fml.tag;
+        // Fast path when merging a FastCompoundTag MapLike directly (no Stream/Pair allocations).
+        if (values instanceof FastCompoundTag src) {
             if (src.isEmpty()) {
                 return DataResult.success(map == empty() ? emptyMap() : map);
             }
@@ -553,6 +574,11 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
     }
 
     @Override
+    public ListBuilder<FastTag> listBuilder() {
+        return new FastListBuilder(this);
+    }
+
+    @Override
     public String toString() {
         return "FastNBT";
     }
@@ -575,37 +601,6 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
             case FastLongArrayTag la -> la.isEmpty() ? new GenericListCollector() : new LongListCollector(la);
             default -> null;
         };
-    }
-
-    static final class FastMapLike implements MapLike<FastTag> {
-        final FastCompoundTag tag;
-
-        FastMapLike(FastCompoundTag tag) {
-            this.tag = tag;
-        }
-
-        @Override
-        public FastTag get(FastTag key) {
-            if (key instanceof FastStringTag s) {
-                return tag.get(s.value());
-            }
-            throw new UnsupportedOperationException("Cannot get map value for non-string key: " + key);
-        }
-
-        @Override
-        public FastTag get(String key) {
-            return tag.get(key);
-        }
-
-        @Override
-        public Stream<Pair<FastTag, FastTag>> entries() {
-            return INSTANCE.getMapValues(tag).result().orElse(Stream.empty());
-        }
-
-        @Override
-        public String toString() {
-            return "FastMapLike[" + tag + "]";
-        }
     }
 
     private interface ListCollector {
@@ -732,6 +727,8 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
 
     private static final class FastRecordBuilder implements RecordBuilder<FastTag> {
         private final FastNbtOps ops;
+        private String singleKey;
+        private FastTag singleValue;
         private FastCompoundTag direct;
         private Lifecycle lifecycle = Lifecycle.stable();
         private DataResult<FastCompoundTag> errorState;
@@ -740,10 +737,41 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
             this.ops = ops;
         }
 
+        private void putDirect(String key, FastTag value) {
+            Objects.requireNonNull(key, "CompoundTag key");
+            Objects.requireNonNull(value, "CompoundTag value");
+            FastCompoundTag d = direct;
+            if (d != null) {
+                d.put(key, value);
+                return;
+            }
+            String sk = singleKey;
+            if (sk == null) {
+                singleKey = key;
+                singleValue = value;
+                return;
+            }
+            if (sk == key || sk.equals(key)) {
+                singleValue = value;
+                return;
+            }
+            d = new FastCompoundTag(4);
+            d.putUnique(sk, singleValue);
+            d.putUnique(key, value);
+            direct = d;
+            singleKey = null;
+            singleValue = null;
+        }
+
         private FastCompoundTag ensureDirect() {
             FastCompoundTag d = direct;
             if (d == null) {
                 d = new FastCompoundTag();
+                if (singleKey != null) {
+                    d.putUnique(singleKey, singleValue);
+                    singleKey = null;
+                    singleValue = null;
+                }
                 direct = d;
             }
             return d;
@@ -764,7 +792,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         @Override
         public RecordBuilder<FastTag> add(String key, FastTag value) {
             if (errorState == null) {
-                ensureDirect().put(key, value);
+                putDirect(key, value);
                 return this;
             }
             errorState = errorState.map(b -> {
@@ -778,7 +806,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         public RecordBuilder<FastTag> add(String key, DataResult<FastTag> value) {
             if (errorState == null) {
                 if (value instanceof DataResult.Success<FastTag> s) {
-                    ensureDirect().put(key, s.value());
+                    putDirect(key, s.value());
                     lifecycle = lifecycle.add(s.lifecycle());
                     return this;
                 }
@@ -798,7 +826,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         @Override
         public RecordBuilder<FastTag> add(FastTag key, FastTag value) {
             if (errorState == null && key instanceof FastStringTag s) {
-                ensureDirect().put(s.value(), value);
+                putDirect(s.value(), value);
                 lifecycle = Lifecycle.experimental();
                 return this;
             }
@@ -867,12 +895,25 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
 
         @Override
         public DataResult<FastTag> build(FastTag prefix) {
+            String sk = this.singleKey;
+            FastTag sv = this.singleValue;
             FastCompoundTag d = this.direct;
             DataResult<FastCompoundTag> err = this.errorState;
+            this.singleKey = null;
+            this.singleValue = null;
             this.direct = null;
             this.lifecycle = Lifecycle.stable();
             this.errorState = null;
             if (err == null) {
+                if (sk != null) {
+                    if (prefix == null || prefix == FastEndTag.INSTANCE) {
+                        return DataResult.success(new FastCompoundTag(new String[]{sk}, new FastTag[]{sv}, 1));
+                    }
+                    if (prefix instanceof FastCompoundTag c) {
+                        return DataResult.success(c.withPut(sk, sv));
+                    }
+                    return DataResult.error(() -> "mergeToMap called with not a map: " + prefix, prefix);
+                }
                 return buildFromCompound(d, prefix);
             }
             return err.flatMap(b -> buildFromCompound(b, prefix));
@@ -892,6 +933,124 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
                 return DataResult.success(c.withMerged(d));
             }
             return DataResult.error(() -> "mergeToMap called with not a map: " + prefix, prefix);
+        }
+    }
+
+    private static final class FastListBuilder implements ListBuilder<FastTag> {
+        private final FastNbtOps ops;
+        private FastListTag direct;
+        private Lifecycle lifecycle = Lifecycle.stable();
+        private DataResult<FastListTag> errorState;
+
+        FastListBuilder(FastNbtOps ops) {
+            this.ops = ops;
+        }
+
+        private FastListTag ensureDirect() {
+            FastListTag d = direct;
+            if (d == null) {
+                d = new FastListTag();
+                direct = d;
+            }
+            return d;
+        }
+
+        private DataResult<FastListTag> currentResult() {
+            if (errorState != null) {
+                return errorState;
+            }
+            return DataResult.success(ensureDirect(), lifecycle);
+        }
+
+        @Override
+        public DynamicOps<FastTag> ops() {
+            return ops;
+        }
+
+        @Override
+        public ListBuilder<FastTag> add(FastTag value) {
+            if (errorState == null) {
+                ensureDirect().add(value);
+                return this;
+            }
+            errorState = errorState.map(b -> {
+                b.add(value);
+                return b;
+            });
+            return this;
+        }
+
+        @Override
+        public ListBuilder<FastTag> add(DataResult<FastTag> value) {
+            if (errorState == null) {
+                if (value instanceof DataResult.Success<FastTag> s) {
+                    ensureDirect().add(s.value());
+                    lifecycle = lifecycle.add(s.lifecycle());
+                    return this;
+                }
+                errorState = DataResult.success(ensureDirect(), lifecycle).apply2stable((b, v) -> {
+                    b.add(v);
+                    return b;
+                }, value);
+                return this;
+            }
+            errorState = errorState.apply2stable((b, v) -> {
+                b.add(v);
+                return b;
+            }, value);
+            return this;
+        }
+
+        @Override
+        public ListBuilder<FastTag> withErrorsFrom(DataResult<?> result) {
+            if (errorState == null && result instanceof DataResult.Success<?> s) {
+                lifecycle = lifecycle.add(s.lifecycle());
+                return this;
+            }
+            errorState = currentResult().flatMap(b -> result.map(ignored -> b));
+            return this;
+        }
+
+        @Override
+        public ListBuilder<FastTag> mapError(UnaryOperator<String> onError) {
+            if (errorState != null) {
+                errorState = errorState.mapError(onError);
+            }
+            return this;
+        }
+
+        @Override
+        public DataResult<FastTag> build(FastTag prefix) {
+            FastListTag d = this.direct;
+            DataResult<FastListTag> err = this.errorState;
+            this.direct = null;
+            this.lifecycle = Lifecycle.stable();
+            this.errorState = null;
+            if (err == null) {
+                return buildFromList(ops, d, prefix);
+            }
+            return err.flatMap(b -> buildFromList(ops, b, prefix));
+        }
+
+        private static DataResult<FastTag> buildFromList(FastNbtOps ops, FastListTag d, FastTag prefix) {
+            if (prefix == FastEndTag.INSTANCE) {
+                return DataResult.success(d != null ? d : new FastListTag());
+            }
+            if (prefix instanceof FastListTag l) {
+                if (l.isEmpty()) {
+                    return DataResult.success(d != null ? d : new FastListTag());
+                }
+                if (d == null || d.isEmpty()) {
+                    return DataResult.success(l.shallowCopy());
+                }
+                FastListTag out = l.shallowCopyWithCapacity(l.size() + d.size());
+                out.addAll(d);
+                return DataResult.success(out);
+            }
+            List<FastTag> values = (d == null || d.isEmpty())
+                    ? List.of()
+                    : Arrays.asList(Arrays.copyOf(d.rawElements(), d.size()));
+            return ops.mergeToList(prefix, values);
         }
     }
 }

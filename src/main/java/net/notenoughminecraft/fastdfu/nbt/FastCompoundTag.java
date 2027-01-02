@@ -1,5 +1,6 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.MapLike;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
@@ -14,13 +15,14 @@ import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.stream.Stream;
 
 /**
  * Mutable {@code TAG_Compound} (ID 10) backed by flat parallel {@code String[]}/{@code FastTag[]}
  * arrays for {@code <= 16} entries, auto-promoting to fastutil {@link Object2ObjectOpenHashMap}
  * when a 17th distinct key is inserted.
  */
-public final class FastCompoundTag implements FastTag {
+public final class FastCompoundTag implements FastTag, MapLike<FastTag> {
     public static final int PROMOTE_THRESHOLD = 16;
 
     private String[] keys;
@@ -260,15 +262,39 @@ public final class FastCompoundTag implements FastTag {
         return copy;
     }
 
+    @Override
+    public FastTag get(FastTag key) {
+        if (key instanceof FastStringTag s) {
+            return get(s.value());
+        }
+        throw new UnsupportedOperationException("Cannot get map value for non-string key: " + key);
+    }
+
+    @Override
+    public Stream<Pair<FastTag, FastTag>> entries() {
+        return FastNbtOps.INSTANCE.getMapValues(this).result().orElse(Stream.empty());
+    }
+
+    boolean isSingleKey(String key) {
+        if (map != null) {
+            return map.size() == 1 && map.containsKey(key);
+        }
+        if (size != 1) {
+            return false;
+        }
+        String k0 = keys[0];
+        return k0 == key || k0.equals(key);
+    }
+
     /**
      * Returns a lazily cached {@code DataResult.Success<MapLike<FastTag>>} view over {@code this}.
-     * Thread-safe via benign publication of {@code DataResult$Success} and {@code FastMapLike},
-     * both of which store only immutable {@code final} fields.
+     * Thread-safe via benign publication of {@code DataResult$Success}, which stores only
+     * immutable {@code final} fields.
      */
     DataResult<MapLike<FastTag>> asMapDataResult() {
         DataResult<MapLike<FastTag>> r = cachedMapResult;
         if (r == null) {
-            r = DataResult.success(new FastNbtOps.FastMapLike(this));
+            r = DataResult.success(this);
             cachedMapResult = r;
         }
         return r;
@@ -608,9 +634,10 @@ public final class FastCompoundTag implements FastTag {
             }
         }
         int len = key.length();
+        char c0 = len > 0 ? key.charAt(0) : 0;
         for (int i = 0; i < n; i++) {
             String ki = k[i];
-            if (ki.length() == len && ki.equals(key)) {
+            if (ki.length() == len && (len == 0 || ki.charAt(0) == c0) && ki.equals(key)) {
                 return i;
             }
         }

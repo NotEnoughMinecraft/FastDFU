@@ -1,5 +1,7 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import com.mojang.serialization.DataResult;
+
 /**
  * Immutable {@code TAG_Long} (ID 4) with small-value flyweight cache.
  */
@@ -7,6 +9,8 @@ public final class FastLongTag implements FastNumericTag {
     private static final int CACHE_MIN = -128;
     private static final int CACHE_MAX = 1024;
     private static final FastLongTag[] CACHE = new FastLongTag[CACHE_MAX - CACHE_MIN + 1];
+    @SuppressWarnings("unchecked")
+    private static final DataResult<FastTag>[] TAG_RESULTS = new DataResult[CACHE.length];
 
     static {
         for (int i = CACHE_MIN; i <= CACHE_MAX; i++) {
@@ -27,6 +31,19 @@ public final class FastLongTag implements FastNumericTag {
             return CACHE[(int) value - CACHE_MIN];
         }
         return new FastLongTag(value);
+    }
+
+    DataResult<FastTag> asTagDataResult() {
+        if (value >= CACHE_MIN && value <= CACHE_MAX) {
+            int idx = (int) value - CACHE_MIN;
+            DataResult<FastTag> r = TAG_RESULTS[idx];
+            if (r == null) {
+                r = DataResult.success(this);
+                TAG_RESULTS[idx] = r;
+            }
+            return r;
+        }
+        return DataResult.success(this);
     }
 
     public long value() {

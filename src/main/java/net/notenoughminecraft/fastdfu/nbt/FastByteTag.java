@@ -1,10 +1,14 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import com.mojang.serialization.DataResult;
+
 /**
  * Immutable {@code TAG_Byte} (ID 1) with full 256-entry flyweight cache.
  */
 public final class FastByteTag implements FastNumericTag {
     private static final FastByteTag[] CACHE = new FastByteTag[256];
+    @SuppressWarnings("unchecked")
+    private static final DataResult<FastTag>[] TAG_RESULTS = new DataResult[256];
     public static final FastByteTag ZERO;
     public static final FastByteTag ONE;
 
@@ -28,6 +32,16 @@ public final class FastByteTag implements FastNumericTag {
 
     public static FastByteTag valueOf(boolean value) {
         return value ? ONE : ZERO;
+    }
+
+    DataResult<FastTag> asTagDataResult() {
+        int idx = value + 128;
+        DataResult<FastTag> r = TAG_RESULTS[idx];
+        if (r == null) {
+            r = DataResult.success(this);
+            TAG_RESULTS[idx] = r;
+        }
+        return r;
     }
 
     public byte value() {

@@ -56,7 +56,7 @@ public final class FastListTag implements FastTag {
      * a single-entry compound whose sole key is the empty string {@code ""}.
      */
     public static boolean isWrapper(FastCompoundTag tag) {
-        return tag.size() == 1 && tag.containsKey("");
+        return tag.isSingleKey("");
     }
 
     /**

@@ -1,13 +1,14 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import it.unimi.dsi.fastutil.objects.Object2ObjectMap;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.ObjectIterator;
 
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.UTFDataFormatException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.Map;
 
 /**
  * High-speed binary NBT reader and writer with zero-copy array slices,
@@ -92,7 +93,10 @@ public final class FastNbtIo {
     private static void writeCompoundPayload(FastCompoundTag tag, FastByteBuffer out) {
         Object2ObjectOpenHashMap<String, FastTag> map = tag.rawMap();
         if (map != null) {
-            for (Map.Entry<String, FastTag> e : map.object2ObjectEntrySet()) {
+            ObjectIterator<Object2ObjectMap.Entry<String, FastTag>> it =
+                    map.object2ObjectEntrySet().fastIterator();
+            while (it.hasNext()) {
+                Object2ObjectMap.Entry<String, FastTag> e = it.next();
                 writeNamedEntry(e.getKey(), e.getValue(), out);
             }
         } else {
@@ -486,6 +490,7 @@ public final class FastNbtIo {
         private String[] stageKeys = new String[256];
         private FastTag[] stageVals = new FastTag[256];
         private int stageTop;
+        private int maxStageTop;
 
         // Per-worker direct-mapped string value cache (stores owned byte[] copies, never aliases input).
         private final FastStringTag[] strValCache = new FastStringTag[STR_CACHE_SIZE];
@@ -499,14 +504,17 @@ public final class FastNbtIo {
             this.maxDepth = maxDepth;
             this.depth = 0;
             this.stageTop = 0;
+            this.maxStageTop = 0;
         }
 
         void release() {
-            if (stageTop > 0) {
-                Arrays.fill(stageKeys, 0, stageTop, null);
-                Arrays.fill(stageVals, 0, stageTop, null);
-                stageTop = 0;
+            int max = maxStageTop;
+            if (max > 0) {
+                Arrays.fill(stageKeys, 0, max, null);
+                Arrays.fill(stageVals, 0, max, null);
+                maxStageTop = 0;
             }
+            stageTop = 0;
             this.data = null;
         }
 
@@ -691,19 +699,21 @@ public final class FastNbtIo {
                     int top = stageTop;
                     int dupIdx = -1;
                     String[] sk = stageKeys;
-                    if (keyInterned || !hasUncached) {
-                        for (int i = base; i < top; i++) {
-                            if (sk[i] == key) {
-                                dupIdx = i;
-                                break;
+                    if (top > base) {
+                        if (keyInterned || !hasUncached) {
+                            for (int i = base; i < top; i++) {
+                                if (sk[i] == key) {
+                                    dupIdx = i;
+                                    break;
+                                }
                             }
-                        }
-                    } else {
-                        for (int i = base; i < top; i++) {
-                            String ki = sk[i];
-                            if (ki == key || ki.equals(key)) {
-                                dupIdx = i;
-                                break;
+                        } else {
+                            for (int i = base; i < top; i++) {
+                                String ki = sk[i];
+                                if (ki == key || ki.equals(key)) {
+                                    dupIdx = i;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -720,22 +730,21 @@ public final class FastNbtIo {
                         stageTop = base;
                         promoted.put(key, value);
                     } else {
-                        ensureStage(top + 1);
+                        int newTop = top + 1;
+                        ensureStage(newTop);
                         stageKeys[top] = key;
                         stageVals[top] = value;
-                        stageTop = top + 1;
+                        stageTop = newTop;
+                        if (newTop > maxStageTop) {
+                            maxStageTop = newTop;
+                        }
                         if (!keyInterned) {
                             hasUncached = true;
                         }
                     }
                 }
             } finally {
-                int top = stageTop;
-                if (top > base) {
-                    Arrays.fill(stageKeys, base, top, null);
-                    Arrays.fill(stageVals, base, top, null);
-                    stageTop = base;
-                }
+                stageTop = base;
                 popDepth();
             }
         }

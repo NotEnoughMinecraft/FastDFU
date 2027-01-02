@@ -232,10 +232,10 @@ public final class StandaloneDfu {
                 // Warm with the active DynamicOps (FastNbtOps vs NbtOps) so 1-slot {ops, ...}
                 // caches in Fold/Comp/Apply match worker execution on chunk #1.
                 if (useFastNbtOps) {
-                    FastCompoundTag skeleton = buildFastPrewarmSkeleton(type, fromVersion);
+                    FastCompoundTag skeleton = buildFastPrewarmSkeleton(type, fromVersion, toVersion);
                     type.update(df, new Dynamic<>(FastNbtOps.INSTANCE, skeleton), fromVersion, toVersion);
                 } else {
-                    CompoundTag skeleton = buildPrewarmSkeleton(type, fromVersion);
+                    CompoundTag skeleton = buildPrewarmSkeleton(type, fromVersion, toVersion);
                     type.update(df, new Dynamic<>(NbtOps.INSTANCE, skeleton), fromVersion, toVersion);
                 }
             } catch (RuntimeException ignored) {
@@ -248,14 +248,17 @@ public final class StandaloneDfu {
         }
     }
 
-    private static CompoundTag buildPrewarmSkeleton(DataFixTypes type, int fromVersion) {
+    private static final int MAX_ENRICHED_PREWARM_TARGET = 3839;
+
+    private static CompoundTag buildPrewarmSkeleton(DataFixTypes type, int fromVersion, int toVersion) {
+        boolean enrich = fromVersion >= FAST_NBTOPS_MIN_VERSION && toVersion <= MAX_ENRICHED_PREWARM_TARGET;
         CompoundTag tag = new CompoundTag();
         if (type == DataFixTypes.CHUNK) {
             if (fromVersion < 2844) {
                 CompoundTag level = new CompoundTag();
                 level.putInt("xPos", 0);
                 level.putInt("zPos", 0);
-                if (fromVersion >= FAST_NBTOPS_MIN_VERSION) {
+                if (enrich) {
                     level.putString("Status", "empty");
                     net.minecraft.nbt.ListTag entities = new net.minecraft.nbt.ListTag();
                     CompoundTag pig = new CompoundTag();
@@ -278,25 +281,27 @@ public final class StandaloneDfu {
             } else {
                 tag.putInt("xPos", 0);
                 tag.putInt("zPos", 0);
-                tag.putString("Status", "minecraft:empty");
-                net.minecraft.nbt.ListTag entities = new net.minecraft.nbt.ListTag();
-                CompoundTag pig = new CompoundTag();
-                pig.putString("id", "minecraft:pig");
-                entities.add(pig);
-                tag.put("entities", entities);
-                net.minecraft.nbt.ListTag blockEntities = new net.minecraft.nbt.ListTag();
-                CompoundTag chest = new CompoundTag();
-                chest.putString("id", "minecraft:chest");
-                chest.putInt("x", 0);
-                chest.putInt("y", 0);
-                chest.putInt("z", 0);
-                blockEntities.add(chest);
-                tag.put("block_entities", blockEntities);
-                CompoundTag ctx = new CompoundTag();
-                ctx.putString("dimension", "minecraft:overworld");
-                tag.put("__context", ctx);
+                if (enrich) {
+                    tag.putString("Status", "minecraft:empty");
+                    net.minecraft.nbt.ListTag entities = new net.minecraft.nbt.ListTag();
+                    CompoundTag pig = new CompoundTag();
+                    pig.putString("id", "minecraft:pig");
+                    entities.add(pig);
+                    tag.put("entities", entities);
+                    net.minecraft.nbt.ListTag blockEntities = new net.minecraft.nbt.ListTag();
+                    CompoundTag chest = new CompoundTag();
+                    chest.putString("id", "minecraft:chest");
+                    chest.putInt("x", 0);
+                    chest.putInt("y", 0);
+                    chest.putInt("z", 0);
+                    blockEntities.add(chest);
+                    tag.put("block_entities", blockEntities);
+                    CompoundTag ctx = new CompoundTag();
+                    ctx.putString("dimension", "minecraft:overworld");
+                    tag.put("__context", ctx);
+                }
             }
-        } else if (type == DataFixTypes.ENTITY_CHUNK && fromVersion >= FAST_NBTOPS_MIN_VERSION) {
+        } else if (type == DataFixTypes.ENTITY_CHUNK && enrich) {
             net.minecraft.nbt.ListTag entities = new net.minecraft.nbt.ListTag();
             CompoundTag pig = new CompoundTag();
             pig.putString("id", "minecraft:pig");
@@ -312,14 +317,15 @@ public final class StandaloneDfu {
         return tag;
     }
 
-    private static FastCompoundTag buildFastPrewarmSkeleton(DataFixTypes type, int fromVersion) {
+    private static FastCompoundTag buildFastPrewarmSkeleton(DataFixTypes type, int fromVersion, int toVersion) {
+        boolean enrich = fromVersion >= FAST_NBTOPS_MIN_VERSION && toVersion <= MAX_ENRICHED_PREWARM_TARGET;
         FastCompoundTag tag = new FastCompoundTag();
         if (type == DataFixTypes.CHUNK) {
             if (fromVersion < 2844) {
-                FastCompoundTag level = new FastCompoundTag(8);
+                FastCompoundTag level = new FastCompoundTag(enrich ? 8 : 2);
                 level.putInt("xPos", 0);
                 level.putInt("zPos", 0);
-                if (fromVersion >= FAST_NBTOPS_MIN_VERSION) {
+                if (enrich) {
                     level.putString("Status", "empty");
                     FastListTag entities = new FastListTag(1, FastTag.TAG_COMPOUND);
                     FastCompoundTag pig = new FastCompoundTag(1);
@@ -342,25 +348,27 @@ public final class StandaloneDfu {
             } else {
                 tag.putInt("xPos", 0);
                 tag.putInt("zPos", 0);
-                tag.putString("Status", "minecraft:empty");
-                FastListTag entities = new FastListTag(1, FastTag.TAG_COMPOUND);
-                FastCompoundTag pig = new FastCompoundTag(1);
-                pig.putString("id", "minecraft:pig");
-                entities.add(pig);
-                tag.put("entities", entities);
-                FastListTag blockEntities = new FastListTag(1, FastTag.TAG_COMPOUND);
-                FastCompoundTag chest = new FastCompoundTag(4);
-                chest.putString("id", "minecraft:chest");
-                chest.putInt("x", 0);
-                chest.putInt("y", 0);
-                chest.putInt("z", 0);
-                blockEntities.add(chest);
-                tag.put("block_entities", blockEntities);
-                FastCompoundTag ctx = new FastCompoundTag(1);
-                ctx.putString("dimension", "minecraft:overworld");
-                tag.put("__context", ctx);
+                if (enrich) {
+                    tag.putString("Status", "minecraft:empty");
+                    FastListTag entities = new FastListTag(1, FastTag.TAG_COMPOUND);
+                    FastCompoundTag pig = new FastCompoundTag(1);
+                    pig.putString("id", "minecraft:pig");
+                    entities.add(pig);
+                    tag.put("entities", entities);
+                    FastListTag blockEntities = new FastListTag(1, FastTag.TAG_COMPOUND);
+                    FastCompoundTag chest = new FastCompoundTag(4);
+                    chest.putString("id", "minecraft:chest");
+                    chest.putInt("x", 0);
+                    chest.putInt("y", 0);
+                    chest.putInt("z", 0);
+                    blockEntities.add(chest);
+                    tag.put("block_entities", blockEntities);
+                    FastCompoundTag ctx = new FastCompoundTag(1);
+                    ctx.putString("dimension", "minecraft:overworld");
+                    tag.put("__context", ctx);
+                }
             }
-        } else if (type == DataFixTypes.ENTITY_CHUNK && fromVersion >= FAST_NBTOPS_MIN_VERSION) {
+        } else if (type == DataFixTypes.ENTITY_CHUNK && enrich) {
             FastListTag entities = new FastListTag(1, FastTag.TAG_COMPOUND);
             FastCompoundTag pig = new FastCompoundTag(1);
             pig.putString("id", "minecraft:pig");
