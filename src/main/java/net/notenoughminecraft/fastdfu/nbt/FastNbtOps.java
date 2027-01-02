@@ -39,6 +39,10 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
     private static final DataResult<Stream<FastTag>> NOT_A_LIST = DataResult.error(() -> "Not a list");
     private static final DataResult<Boolean> BOOL_TRUE = DataResult.success(Boolean.TRUE);
     private static final DataResult<Boolean> BOOL_FALSE = DataResult.success(Boolean.FALSE);
+    private static final int CREATE_STR_CACHE_SIZE = 512;
+    private static final int CREATE_STR_CACHE_MASK = CREATE_STR_CACHE_SIZE - 1;
+    private static final int CREATE_STR_CACHE_MAX_LEN = 64;
+    private static final FastStringTag[] CREATE_STRING_CACHE = new FastStringTag[CREATE_STR_CACHE_SIZE];
 
     private FastNbtOps() {}
 
@@ -146,6 +150,28 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
 
     @Override
     public FastTag createString(String value) {
+        Objects.requireNonNull(value, "StringTag value");
+        int len = value.length();
+        if (len == 0) {
+            return FastStringTag.EMPTY;
+        }
+        if (len <= CREATE_STR_CACHE_MAX_LEN) {
+            int h = (len * 0x9E3779B1)
+                    ^ (value.charAt(0) * 31)
+                    ^ (value.charAt(len - 1) * 17)
+                    ^ (value.charAt(len >>> 1) * 13);
+            if (len >= 4) {
+                h ^= (value.charAt(1) * 257) ^ (value.charAt(len - 2) * 4099);
+            }
+            int slot = (h ^ (h >>> 16)) & CREATE_STR_CACHE_MASK;
+            FastStringTag cached = CREATE_STRING_CACHE[slot];
+            if (cached != null && cached.value().equals(value)) {
+                return cached;
+            }
+            FastStringTag created = FastStringTag.valueOf(value);
+            CREATE_STRING_CACHE[slot] = created;
+            return created;
+        }
         return FastStringTag.valueOf(value);
     }
 
@@ -907,7 +933,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
             if (err == null) {
                 if (sk != null) {
                     if (prefix == null || prefix == FastEndTag.INSTANCE) {
-                        return DataResult.success(new FastCompoundTag(new String[]{sk}, new FastTag[]{sv}, 1));
+                        return DataResult.success(FastCompoundTag.ofSharedKeys(new String[]{sk}, new FastTag[]{sv}, 1));
                     }
                     if (prefix instanceof FastCompoundTag c) {
                         return DataResult.success(c.withPut(sk, sv));
@@ -949,7 +975,7 @@ public final class FastNbtOps implements DynamicOps<FastTag> {
         private FastListTag ensureDirect() {
             FastListTag d = direct;
             if (d == null) {
-                d = new FastListTag();
+                d = new FastListTag(4, FastTag.TAG_END);
                 direct = d;
             }
             return d;

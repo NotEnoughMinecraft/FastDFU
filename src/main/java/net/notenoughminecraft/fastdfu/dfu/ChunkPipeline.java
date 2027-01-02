@@ -27,6 +27,7 @@ import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.util.datafix.DataFixTypes;
+import net.notenoughminecraft.fastdfu.fastpath.FastPath1_18_2;
 import net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_4;
 import net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6;
 import net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11;
@@ -51,9 +52,14 @@ public final class ChunkPipeline {
     // V3097 PoiTypeRemoveFix is the last fixer touching POI_CHUNK; DataFixerUpper.getRule uses
     // strict '>' against makeKey(3097, 0), so >= 3097 has zero active POI fixers.
     public static final int POI_ZERO_FIX_MIN_VERSION = 3097;
+    public static final int SPLIT_2975_VERSION = FastPath1_18_2.SOURCE_VERSION;
     public static final int SPLIT_3700_VERSION = FastPath1_20_4.SOURCE_VERSION;
     public static final int SPLIT_3839_VERSION = FastPath1_20_6.FROM_VERSION;
     private static final long MAX_PRINTED_POS_WARNINGS = 10L;
+
+    public static boolean isSplit2975Enabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("fastdfu.split2975", "true"));
+    }
 
     public static boolean isSplit3700Enabled() {
         return !"false".equalsIgnoreCase(System.getProperty("fastdfu.split3700", "true"));
@@ -319,6 +325,7 @@ public final class ChunkPipeline {
             allTasks.addAll(tasks);
         }
 
+        boolean split2975 = isSplit2975Enabled();
         boolean split3700 = isSplit3700Enabled();
         boolean split3839 = isSplit3839Enabled();
         AtomicLong posWarnings = new AtomicLong();
@@ -349,8 +356,8 @@ public final class ChunkPipeline {
                 Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, category);
                 try {
                     for (RegionTask task : tasks) {
-                        processRegion(task, options, split3700, split3839, writeTimestamp, null, cs.stats, posWarnings,
-                                posWarningsLogged, cs.progress, effectiveListener);
+                        processRegion(task, options, split2975, split3700, split3839, writeTimestamp, null, cs.stats,
+                                posWarnings, posWarningsLogged, cs.progress, effectiveListener);
                         cs.remainingFiles.decrementAndGet();
                     }
                 } finally {
@@ -396,8 +403,8 @@ public final class ChunkPipeline {
             });
             Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, null);
             try {
-                executeUnified(allTasks, catStates, options, split3700, split3839, writeTimestamp, threads, pool,
-                        posWarnings, posWarningsLogged, effectiveListener, listenerLock);
+                executeUnified(allTasks, catStates, options, split2975, split3700, split3839, writeTimestamp, threads,
+                        pool, posWarnings, posWarningsLogged, effectiveListener, listenerLock);
             } finally {
                 stopTicker(ticker);
                 pool.shutdownNow();
@@ -607,6 +614,7 @@ public final class ChunkPipeline {
             List<RegionTask> allTasks,
             CategoryState[] catStates,
             Options options,
+            boolean split2975,
             boolean split3700,
             boolean split3839,
             int writeTimestamp,
@@ -648,8 +656,9 @@ public final class ChunkPipeline {
                             cs.stats.chunksTotal.addAndGet(slots.size());
                             ActiveRegion ar = new ActiveRegion(task, cs, slots, mca.previousExternalKeys());
                             activeRegions.add(ar);
-                            drainActiveRegion(ar, activeRegions, options, split3700, split3839, writeTimestamp,
-                                    posWarnings, posWarningsLogged, remainingTotal, firstError, listener, listenerLock);
+                            drainActiveRegion(ar, activeRegions, options, split2975, split3700, split3839,
+                                    writeTimestamp, posWarnings, posWarningsLogged, remainingTotal, firstError,
+                                    listener, listenerLock);
                             continue;
                         }
                         if (remainingTotal.get() <= 0) {
@@ -662,9 +671,9 @@ public final class ChunkPipeline {
                             }
                             if (ar.nextChunk.get() < ar.count) {
                                 didWork = true;
-                                drainActiveRegion(ar, activeRegions, options, split3700, split3839, writeTimestamp,
-                                        posWarnings, posWarningsLogged, remainingTotal, firstError, listener,
-                                        listenerLock);
+                                drainActiveRegion(ar, activeRegions, options, split2975, split3700, split3839,
+                                        writeTimestamp, posWarnings, posWarningsLogged, remainingTotal, firstError,
+                                        listener, listenerLock);
                                 break;
                             }
                         }
@@ -702,6 +711,7 @@ public final class ChunkPipeline {
             ActiveRegion ar,
             ConcurrentLinkedQueue<ActiveRegion> activeRegions,
             Options options,
+            boolean split2975,
             boolean split3700,
             boolean split3839,
             int writeTimestamp,
@@ -717,8 +727,8 @@ public final class ChunkPipeline {
                 return;
             }
             ar.outcomes[i] = processChunk(
-                    ar.task, ar.slots.get(i), options, split3700, split3839, writeTimestamp, posWarningsLogged,
-                    listener);
+                    ar.task, ar.slots.get(i), options, split2975, split3700, split3839, writeTimestamp,
+                    posWarningsLogged, listener);
             ar.cs.progress.doneChunks.increment();
             if (ar.remainingChunks.decrementAndGet() == 0) {
                 activeRegions.remove(ar);
@@ -738,6 +748,7 @@ public final class ChunkPipeline {
     private static void processRegion(
             RegionTask task,
             Options options,
+            boolean split2975,
             boolean split3700,
             boolean split3839,
             int writeTimestamp,
@@ -762,8 +773,8 @@ public final class ChunkPipeline {
             ChunkOutcome[] outcomes = new ChunkOutcome[count];
             for (int i = 0; i < count; i++) {
                 outcomes[i] = processChunk(
-                        task, slots.get(i), options, split3700, split3839, writeTimestamp, posWarningsLogged,
-                        listener);
+                        task, slots.get(i), options, split2975, split3700, split3839, writeTimestamp,
+                        posWarningsLogged, listener);
             }
             progress.doneChunks.add(count);
 
@@ -854,6 +865,7 @@ public final class ChunkPipeline {
             RegionTask task,
             McaFile.ChunkSlot slot,
             Options options,
+            boolean split2975,
             boolean split3700,
             boolean split3839,
             int writeTimestamp,
@@ -1009,7 +1021,7 @@ public final class ChunkPipeline {
 
         if (useFastOps || (rawVersionFast >= targetVersion && legacy == null)) {
             return upgradeWithFastOps(
-                    task, slot, options, split3700, split3839, writeTimestamp, outVersionId,
+                    task, slot, options, split2975, split3700, split3839, writeTimestamp, outVersionId,
                     fastTag, rawVersionFast, legacy, fastPathBailout, posWarningsLogged, listener);
         }
         return upgradeWithVanillaDfu(
@@ -1172,6 +1184,7 @@ public final class ChunkPipeline {
             RegionTask task,
             McaFile.ChunkSlot slot,
             Options options,
+            boolean split2975,
             boolean split3700,
             boolean split3839,
             int writeTimestamp,
@@ -1202,118 +1215,113 @@ public final class ChunkPipeline {
         }
 
         int preFixVer = fastTag.getInt("DataVersion", category.defaultVersion);
-        // POI_CHUNK bypasses both split-3700 and split-3839 (POI_ZERO_FIX_MIN_VERSION=3097 or direct DFU).
+        // POI_CHUNK bypasses split-2975/3700/3839 (POI_ZERO_FIX_MIN_VERSION=3097 or direct DFU).
         boolean eligibleSplit = options.mode() == Mode.FAST
-                && targetVersion == FastPath1_20_4.TARGET_VERSION
+                && targetVersion == FastPath1_18_2.TARGET_VERSION
                 && (category == Category.REGION || category == Category.ENTITIES);
+        boolean canSplit2975 = split2975 && eligibleSplit && preFixVer <= FastPath1_18_2.SOURCE_VERSION;
         boolean canSplit3700 = split3700 && eligibleSplit && preFixVer <= FastPath1_20_4.SOURCE_VERSION;
         boolean canSplit3839 = split3839 && eligibleSplit && preFixVer < FastPath1_20_6.FROM_VERSION;
-        boolean legacyEquip = (canSplit3700 || canSplit3839) && hasLegacyEquipment(fastTag, category, preFixVer);
 
-        if (canSplit3700 && !legacyEquip) {
-            if (preFixVer < FastPath1_20_4.SOURCE_VERSION) {
-                fastTag = upgradeChunkTagFast(
-                        fastTag,
-                        category.dataFixType(),
-                        category.defaultVersion,
-                        category.usesContext ? task.fastContextTag() : null,
-                        FastPath1_20_4.SOURCE_VERSION);
-            }
-            FastCompoundTag upgraded = (category == Category.REGION)
-                    ? FastPath1_20_4.tryUpgradeChunkTo5141(fastTag, task.dimensionId(), options.eraseCache())
-                    : FastPath1_20_4.tryUpgradeEntityChunkTo5141(fastTag, task.dimensionId());
+        // Exact 2975 and 3700 invoke FastPath1_18_2 / FastPath1_20_4 directly so they can handle
+        // legacy equipment zero-DFU; any DFU split (< 2975, < 3700, < 3839) checks legacyEquip first.
+        if (canSplit2975 && preFixVer == FastPath1_18_2.SOURCE_VERSION) {
+            FastCompoundTag upgraded = tryFastPath1182(category, fastTag, task.dimensionId(), options.eraseCache());
             if (upgraded != null) {
                 fastTag = upgraded;
                 fastPath = true;
             } else {
-                // FastPath1_20_4 left fastTag unmutated at DataVersion=3700; try split-3839 or direct 5141.
                 fastPathBailout = true;
-                if (canSplit3839) {
-                    fastTag = upgradeChunkTagFast(
-                            fastTag,
-                            category.dataFixType(),
-                            category.defaultVersion,
-                            category.usesContext ? task.fastContextTag() : null,
-                            FastPath1_20_6.FROM_VERSION);
-                    FastCompoundTag upgraded3839 = (category == Category.REGION)
-                            ? FastPath1_20_6.tryUpgradeChunkTo5141(
-                                    fastTag, FastPath1_20_6.FROM_VERSION, task.dimensionId(), options.eraseCache())
-                            : FastPath1_20_6.tryUpgradeEntityChunkTo5141(fastTag, FastPath1_20_6.FROM_VERSION);
-                    if (upgraded3839 != null) {
-                        fastTag = upgraded3839;
-                    } else {
-                        fastTag = upgradeChunkTagFast(
-                                fastTag,
-                                category.dataFixType(),
-                                category.defaultVersion,
-                                category.usesContext ? task.fastContextTag() : null,
-                                targetVersion);
-                        if (category == Category.REGION && options.eraseCache()) {
-                            modified |= eraseCacheFast(fastTag);
-                        }
-                    }
+                boolean legacyEquip = hasLegacyEquipment(fastTag, category, preFixVer);
+                if (!legacyEquip && canSplit3700) {
+                    fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                            category.usesContext ? task.fastContextTag() : null, FastPath1_20_4.SOURCE_VERSION);
+                    upgraded = tryFastPath1204(category, fastTag, task.dimensionId(), options.eraseCache());
+                }
+                fastTag = upgraded != null
+                        ? upgraded
+                        : runSplit3839OrDirect5141(task, category, options, fastTag, targetVersion,
+                                !legacyEquip && canSplit3839);
+            }
+        } else if (canSplit3700 && preFixVer == FastPath1_20_4.SOURCE_VERSION) {
+            FastCompoundTag upgraded = tryFastPath1204(category, fastTag, task.dimensionId(), options.eraseCache());
+            if (upgraded != null) {
+                fastTag = upgraded;
+                fastPath = true;
+            } else {
+                fastPathBailout = true;
+                boolean legacyEquip = hasLegacyEquipment(fastTag, category, preFixVer);
+                fastTag = runSplit3839OrDirect5141(task, category, options, fastTag, targetVersion,
+                        !legacyEquip && canSplit3839);
+            }
+        } else {
+            boolean legacyEquip = (canSplit2975 || canSplit3700 || canSplit3839)
+                    && hasLegacyEquipment(fastTag, category, preFixVer);
+            if (legacyEquip) {
+                fastPathBailout = true;
+                if (preFixVer < targetVersion) {
+                    fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                            category.usesContext ? task.fastContextTag() : null, targetVersion);
+                }
+                if (category == Category.REGION && options.eraseCache()) {
+                    modified |= eraseCacheFast(fastTag);
+                }
+            } else if (canSplit2975) {
+                fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                        category.usesContext ? task.fastContextTag() : null, FastPath1_18_2.SOURCE_VERSION);
+                FastCompoundTag upgraded = tryFastPath1182(category, fastTag, task.dimensionId(), options.eraseCache());
+                if (upgraded != null) {
+                    fastTag = upgraded;
+                    fastPath = true;
                 } else {
-                    fastTag = upgradeChunkTagFast(
-                            fastTag,
-                            category.dataFixType(),
-                            category.defaultVersion,
-                            category.usesContext ? task.fastContextTag() : null,
-                            targetVersion);
+                    fastPathBailout = true;
+                    if (canSplit3700) {
+                        fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                                category.usesContext ? task.fastContextTag() : null, FastPath1_20_4.SOURCE_VERSION);
+                        upgraded = tryFastPath1204(category, fastTag, task.dimensionId(), options.eraseCache());
+                    }
+                    fastTag = upgraded != null
+                            ? upgraded
+                            : runSplit3839OrDirect5141(task, category, options, fastTag, targetVersion, canSplit3839);
+                }
+            } else if (canSplit3700) {
+                fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                        category.usesContext ? task.fastContextTag() : null, FastPath1_20_4.SOURCE_VERSION);
+                FastCompoundTag upgraded = tryFastPath1204(category, fastTag, task.dimensionId(), options.eraseCache());
+                if (upgraded != null) {
+                    fastTag = upgraded;
+                    fastPath = true;
+                } else {
+                    fastPathBailout = true;
+                    fastTag = runSplit3839OrDirect5141(task, category, options, fastTag, targetVersion, canSplit3839);
+                }
+            } else if (canSplit3839) {
+                fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                        category.usesContext ? task.fastContextTag() : null, FastPath1_20_6.FROM_VERSION);
+                FastCompoundTag upgraded = tryFastPath1206(category, fastTag, task.dimensionId(), options.eraseCache());
+                if (upgraded != null) {
+                    fastTag = upgraded;
+                    fastPath = true;
+                } else {
+                    fastPathBailout = true;
+                    fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                            category.usesContext ? task.fastContextTag() : null, targetVersion);
                     if (category == Category.REGION && options.eraseCache()) {
-                        modified |= eraseCacheFast(fastTag);
+                        eraseCacheFast(fastTag);
                     }
                 }
-            }
-            if (category == Category.REGION) {
-                posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, posWarningsLogged, listener);
-            }
-        } else if (canSplit3839 && !legacyEquip) {
-            fastTag = upgradeChunkTagFast(
-                    fastTag,
-                    category.dataFixType(),
-                    category.defaultVersion,
-                    category.usesContext ? task.fastContextTag() : null,
-                    FastPath1_20_6.FROM_VERSION);
-            FastCompoundTag upgraded = (category == Category.REGION)
-                    ? FastPath1_20_6.tryUpgradeChunkTo5141(
-                            fastTag, FastPath1_20_6.FROM_VERSION, task.dimensionId(), options.eraseCache())
-                    : FastPath1_20_6.tryUpgradeEntityChunkTo5141(fastTag, FastPath1_20_6.FROM_VERSION);
-            if (upgraded != null) {
-                fastTag = upgraded;
-                fastPath = true;
             } else {
-                fastPathBailout = true;
-                fastTag = upgradeChunkTagFast(
-                        fastTag,
-                        category.dataFixType(),
-                        category.defaultVersion,
-                        category.usesContext ? task.fastContextTag() : null,
-                        targetVersion);
+                if (preFixVer < targetVersion) {
+                    fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion,
+                            category.usesContext ? task.fastContextTag() : null, targetVersion);
+                }
                 if (category == Category.REGION && options.eraseCache()) {
                     modified |= eraseCacheFast(fastTag);
                 }
             }
-            if (category == Category.REGION) {
-                posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, posWarningsLogged, listener);
-            }
-        } else {
-            if (legacyEquip) {
-                fastPathBailout = true;
-            }
-            if (preFixVer < targetVersion) {
-                fastTag = upgradeChunkTagFast(
-                        fastTag,
-                        category.dataFixType(),
-                        category.defaultVersion,
-                        category.usesContext ? task.fastContextTag() : null,
-                        targetVersion);
-            }
-            if (category == Category.REGION) {
-                if (options.eraseCache()) {
-                    modified |= eraseCacheFast(fastTag);
-                }
-                posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, posWarningsLogged, listener);
-            }
+        }
+        if (category == Category.REGION) {
+            posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, posWarningsLogged, listener);
         }
 
         modified |= (rawVersionFast < targetVersion);
@@ -1324,6 +1332,50 @@ public final class ChunkPipeline {
         McaFile.EncodedChunk enc = encodeChunk(
                 slot, writeTimestamp, outVersionId, fastTag, options.deflateLevel());
         return new ChunkOutcome(enc, true, false, fastPath, fastPathBailout, legacyMerged, posWarning);
+    }
+
+    private static FastCompoundTag tryFastPath1182(
+            Category category, FastCompoundTag fastTag, String dimensionId, boolean eraseCache) {
+        return category == Category.REGION
+                ? FastPath1_18_2.tryUpgradeChunkTo5141(fastTag, dimensionId, eraseCache)
+                : FastPath1_18_2.tryUpgradeEntityChunkTo5141(fastTag, dimensionId);
+    }
+
+    private static FastCompoundTag tryFastPath1204(
+            Category category, FastCompoundTag fastTag, String dimensionId, boolean eraseCache) {
+        return category == Category.REGION
+                ? FastPath1_20_4.tryUpgradeChunkTo5141(fastTag, dimensionId, eraseCache)
+                : FastPath1_20_4.tryUpgradeEntityChunkTo5141(fastTag, dimensionId);
+    }
+
+    private static FastCompoundTag tryFastPath1206(
+            Category category, FastCompoundTag fastTag, String dimensionId, boolean eraseCache) {
+        return category == Category.REGION
+                ? FastPath1_20_6.tryUpgradeChunkTo5141(fastTag, FastPath1_20_6.FROM_VERSION, dimensionId, eraseCache)
+                : FastPath1_20_6.tryUpgradeEntityChunkTo5141(fastTag, FastPath1_20_6.FROM_VERSION);
+    }
+
+    private static FastCompoundTag runSplit3839OrDirect5141(
+            RegionTask task,
+            Category category,
+            Options options,
+            FastCompoundTag fastTag,
+            int targetVersion,
+            boolean trySplit3839) {
+        FastCompoundTag ctx = category.usesContext ? task.fastContextTag() : null;
+        if (trySplit3839) {
+            fastTag = upgradeChunkTagFast(
+                    fastTag, category.dataFixType(), category.defaultVersion, ctx, FastPath1_20_6.FROM_VERSION);
+            FastCompoundTag upgraded3839 = tryFastPath1206(category, fastTag, task.dimensionId(), options.eraseCache());
+            if (upgraded3839 != null) {
+                return upgraded3839;
+            }
+        }
+        fastTag = upgradeChunkTagFast(fastTag, category.dataFixType(), category.defaultVersion, ctx, targetVersion);
+        if (category == Category.REGION && options.eraseCache()) {
+            eraseCacheFast(fastTag);
+        }
+        return fastTag;
     }
 
     private static ChunkOutcome upgradeWithVanillaDfu(

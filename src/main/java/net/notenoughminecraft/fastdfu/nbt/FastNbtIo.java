@@ -687,7 +687,7 @@ public final class FastNbtIo {
                         FastTag[] cv = new FastTag[count];
                         System.arraycopy(stageKeys, base, ck, 0, count);
                         System.arraycopy(stageVals, base, cv, 0, count);
-                        return new FastCompoundTag(ck, cv, count);
+                        return FastCompoundTag.ofSharedKeys(ck, cv, count);
                     }
                     String key = readKey();
                     boolean keyInterned = lastKeyInterned;

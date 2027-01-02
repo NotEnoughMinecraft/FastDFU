@@ -5,6 +5,7 @@ import static net.notenoughminecraft.fastdfu.fastpath.FastPathCommon.ensureNames
 import static net.notenoughminecraft.fastdfu.fastpath.FastPathCommon.renameField;
 import static net.notenoughminecraft.fastdfu.fastpath.FastPathCommon.setEmptyEndIfEmpty;
 
+import java.util.ArrayList;
 import java.util.Map;
 import java.util.Set;
 import net.notenoughminecraft.fastdfu.nbt.FastByteTag;
@@ -223,6 +224,7 @@ public final class FastPath1_20_4 {
         // Isolate root and the two containers touched in 3700 -> 3839 (sections/ticks are untouched
         // here, and FastPath1_20_6 only mutates sections after its own pre-scan succeeds).
         FastCompoundTag work = root.shallowCopy();
+        EquipRestoreLog equipLog = null;
 
         FastTag rawEntities = work.get("entities");
         if (rawEntities instanceof FastListTag entities) {
@@ -231,8 +233,9 @@ public final class FastPath1_20_4 {
                 empty.setEmptyElementType(FastTag.TAG_END);
                 work.put("entities", empty);
             } else {
+                equipLog = new EquipRestoreLog();
                 FastListTag entitiesCopy = entities.copy();
-                upgradeEntityTreeList(entitiesCopy);
+                upgradeEntityTreeList(entitiesCopy, equipLog);
                 work.put("entities", entitiesCopy);
             }
         }
@@ -244,11 +247,14 @@ public final class FastPath1_20_4 {
                 empty.setEmptyElementType(FastTag.TAG_END);
                 work.put("block_entities", empty);
             } else {
+                if (equipLog == null) {
+                    equipLog = new EquipRestoreLog();
+                }
                 FastListTag beCopy = blockEntities.copy();
                 int n = beCopy.size();
                 for (int i = 0; i < n; i++) {
                     if (beCopy.get(i) instanceof FastCompoundTag be) {
-                        upgradeBlockEntity(be);
+                        upgradeBlockEntity(be, equipLog);
                     }
                 }
                 work.put("block_entities", beCopy);
@@ -256,7 +262,11 @@ public final class FastPath1_20_4 {
         }
 
         work.putInt("DataVersion", BRIDGE_VERSION);
-        return FastPath1_20_6.tryUpgradeChunkTo5141(work, BRIDGE_VERSION, dimension, eraseCache);
+        FastCompoundTag out = FastPath1_20_6.tryUpgradeChunkTo5141(work, BRIDGE_VERSION, dimension, eraseCache);
+        if (out != null && equipLog != null) {
+            equipLog.restoreAll();
+        }
+        return out;
     }
 
     /**
@@ -279,6 +289,7 @@ public final class FastPath1_20_4 {
         }
 
         FastCompoundTag work = root.shallowCopy();
+        EquipRestoreLog equipLog = null;
         FastTag rawEntities = work.get("Entities");
         if (rawEntities instanceof FastListTag entities) {
             if (entities.isEmpty()) {
@@ -286,14 +297,44 @@ public final class FastPath1_20_4 {
                 empty.setEmptyElementType(FastTag.TAG_END);
                 work.put("Entities", empty);
             } else {
+                equipLog = new EquipRestoreLog();
                 FastListTag entitiesCopy = entities.copy();
-                upgradeEntityTreeList(entitiesCopy);
+                upgradeEntityTreeList(entitiesCopy, equipLog);
                 work.put("Entities", entitiesCopy);
             }
         }
 
         work.putInt("DataVersion", BRIDGE_VERSION);
-        return FastPath1_20_6.tryUpgradeEntityChunkTo5141(work, BRIDGE_VERSION);
+        FastCompoundTag out = FastPath1_20_6.tryUpgradeEntityChunkTo5141(work, BRIDGE_VERSION);
+        if (out != null && equipLog != null) {
+            equipLog.restoreAll();
+        }
+        return out;
+    }
+
+    private record SavedEquipField(FastCompoundTag entity, String key, FastTag rawCopy) {
+    }
+
+    private static final class EquipRestoreLog {
+        private ArrayList<SavedEquipField> entries;
+
+        void save(FastCompoundTag entity, String key, FastTag rawCopy) {
+            if (entries == null) {
+                entries = new ArrayList<>(4);
+            }
+            entries.add(new SavedEquipField(entity, key, rawCopy));
+        }
+
+        void restoreAll() {
+            if (entries == null) {
+                return;
+            }
+            int n = entries.size();
+            for (int i = 0; i < n; i++) {
+                SavedEquipField e = entries.get(i);
+                e.entity.put(e.key, e.rawCopy);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -306,7 +347,7 @@ public final class FastPath1_20_4 {
             if (!(rawEntities instanceof FastListTag entities)) {
                 return false;
             }
-            if (!entities.isEmpty() && !scanEntityTreeList(entities)) {
+            if (!entities.isEmpty() && !scanEntityTreeList(entities, true)) {
                 return false;
             }
         }
@@ -335,47 +376,66 @@ public final class FastPath1_20_4 {
         if (!(rawEntities instanceof FastListTag entities)) {
             return false;
         }
-        return entities.isEmpty() || scanEntityTreeList(entities);
+        return entities.isEmpty() || scanEntityTreeList(entities, true);
     }
 
-    private static boolean scanEntityTreeList(FastListTag list) {
+    private static boolean scanEntityTreeList(FastListTag list, boolean allowLegacyEquip) {
         int n = list.size();
         for (int i = 0; i < n; i++) {
-            if (list.get(i) instanceof FastCompoundTag e && !scanEntityTree(e)) {
+            if (list.get(i) instanceof FastCompoundTag e && !scanEntityTree(e, allowLegacyEquip)) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean scanEntityTree(FastCompoundTag entity) {
+    private static boolean scanEntityTree(FastCompoundTag entity, boolean allowLegacyEquip) {
         FastTag rawPassengers = entity.get("Passengers");
         if (rawPassengers != null) {
             if (!(rawPassengers instanceof FastListTag passengers)) {
                 return false;
             }
-            if (!passengers.isEmpty() && !scanEntityTreeList(passengers)) {
+            if (!passengers.isEmpty() && !scanEntityTreeList(passengers, allowLegacyEquip)) {
                 return false;
             }
         }
-        return scanEntity(entity);
+        return scanEntity(entity, allowLegacyEquip);
     }
 
-    private static boolean scanEntity(FastCompoundTag entity) {
+    private static boolean scanEntity(FastCompoundTag entity, boolean allowLegacyEquip) {
         if (!scanTextComponent(entity.get("CustomName"))) {
             return false;
         }
 
-        // V4301 EquipmentFormatFix parity guard (#24): bail out on any non-empty legacy equipment.
-        if (hasNonEmptyItemList(entity, "HandItems")
-                || hasNonEmptyItemList(entity, "ArmorItems")
-                || hasNonEmptyCompoundField(entity, "body_armor_item")
-                || hasNonEmptyCompoundField(entity, "saddle")
-                || hasNonEmptyCompoundField(entity, "ArmorItem")
+        // Keep 3808 ArmorItem/DecorItem and 4300 SaddleItem bailed out.
+        if (hasNonEmptyCompoundField(entity, "ArmorItem")
                 || hasNonEmptyCompoundField(entity, "DecorItem")
                 || hasNonEmptyCompoundField(entity, "SaddleItem")) {
             return false;
         }
+
+        // V4301 EquipmentFormatFix: HandItems, ArmorItems, body_armor_item, saddle are saved raw
+        // in EquipRestoreLog, upgraded into equipment via FastPath1_20_6, then restored verbatim.
+        boolean hasLegacyEquip = hasNonEmptyItemList(entity, "HandItems")
+                || hasNonEmptyItemList(entity, "ArmorItems")
+                || hasNonEmptyCompoundField(entity, "body_armor_item")
+                || hasNonEmptyCompoundField(entity, "saddle");
+        if (hasLegacyEquip) {
+            if (!allowLegacyEquip || entity.containsKey("equipment")) {
+                return false;
+            }
+            // Guard against 4300 SaddleEquipmentSlotFix overwriting a pre-existing saddle field.
+            if (entity.containsKey("saddle") && entity.getBoolean("Saddle", false)) {
+                return false;
+            }
+        }
+        if (!scanItemListField(entity, "HandItems")
+                || !scanItemListField(entity, "ArmorItems")
+                || !scanItemField(entity, "body_armor_item")
+                || !scanItemField(entity, "saddle")) {
+            return false;
+        }
+
         FastTag rawEq = entity.get("equipment");
         if (rawEq != null) {
             if (!(rawEq instanceof FastCompoundTag eq)) {
@@ -450,7 +510,7 @@ public final class FastPath1_20_4 {
             case "minecraft:chest_minecart", "minecraft:hopper_minecart", "minecraft:chest_boat",
                     "minecraft:donkey", "minecraft:llama", "minecraft:mule", "minecraft:trader_llama" ->
                     scanItemListField(entity, "Items");
-            case "minecraft:spawner_minecart" -> scanSpawner(entity, "SpawnData", "SpawnPotentials");
+            case "minecraft:spawner_minecart" -> scanSpawner(entity, "SpawnData", "SpawnPotentials", true, true);
             case "minecraft:command_block_minecart" -> scanTextComponent(entity.get("LastOutput"));
             case "minecraft:allay", "minecraft:piglin", "minecraft:pillager" ->
                     scanItemListField(entity, "Inventory");
@@ -531,14 +591,19 @@ public final class FastPath1_20_4 {
         return true;
     }
 
-    private static boolean scanSpawner(FastCompoundTag owner, String sdKey, String spKey) {
+    private static boolean scanSpawner(
+            FastCompoundTag owner,
+            String sdKey,
+            String spKey,
+            boolean allowLegacyEquipSd,
+            boolean allowLegacyEquipSp) {
         FastTag rawSd = owner.get(sdKey);
         if (rawSd != null) {
             if (!(rawSd instanceof FastCompoundTag sd)) {
                 return false;
             }
             FastTag rawEnt = sd.get("entity");
-            if (rawEnt != null && (!(rawEnt instanceof FastCompoundTag ent) || !scanEntityTree(ent))) {
+            if (rawEnt != null && (!(rawEnt instanceof FastCompoundTag ent) || !scanEntityTree(ent, allowLegacyEquipSd))) {
                 return false;
             }
         }
@@ -556,7 +621,7 @@ public final class FastPath1_20_4 {
                             return false;
                         }
                         FastTag rawEnt = data.get("entity");
-                        if (rawEnt != null && (!(rawEnt instanceof FastCompoundTag ent) || !scanEntityTree(ent))) {
+                        if (rawEnt != null && (!(rawEnt instanceof FastCompoundTag ent) || !scanEntityTree(ent, allowLegacyEquipSp))) {
                             return false;
                         }
                     }
@@ -591,8 +656,9 @@ public final class FastPath1_20_4 {
                 if (be.containsKey("normal_config") || be.containsKey("ominous_config")) {
                     yield false;
                 }
-                yield scanSpawner(be, "spawn_data", "spawn_potentials")
-                        && scanSpawner(be, "SpawnData", "SpawnPotentials");
+                // 3825 moves lowercase spawn_potentials inside normal_config, which FastPath1_20_6 skips.
+                yield scanSpawner(be, "spawn_data", "spawn_potentials", true, false)
+                        && scanSpawner(be, "SpawnData", "SpawnPotentials", true, true);
             }
             case "minecraft:sign", "minecraft:hanging_sign" ->
                     scanSignSide(be.get("front_text")) && scanSignSide(be.get("back_text"));
@@ -607,7 +673,7 @@ public final class FastPath1_20_4 {
             case "minecraft:brushable_block", "minecraft:decorated_pot" -> scanItemField(be, "item");
             case "minecraft:jukebox" -> scanItemField(be, "RecordItem");
             case "minecraft:lectern" -> scanItemField(be, "Book");
-            case "minecraft:mob_spawner" -> scanSpawner(be, "SpawnData", "SpawnPotentials");
+            case "minecraft:mob_spawner" -> scanSpawner(be, "SpawnData", "SpawnPotentials", true, true);
             default -> true;
         };
     }
@@ -656,7 +722,7 @@ public final class FastPath1_20_4 {
                 return false;
             }
             FastTag rawEd = b.get(entityKey);
-            if (rawEd != null && (!(rawEd instanceof FastCompoundTag ed) || !scanEntityTree(ed))) {
+            if (rawEd != null && (!(rawEd instanceof FastCompoundTag ed) || !scanEntityTree(ed, true))) {
                 return false;
             }
         }
@@ -899,24 +965,24 @@ public final class FastPath1_20_4 {
     // Entity upgrade 3700 -> 3839
     // -------------------------------------------------------------------------
 
-    private static void upgradeEntityTreeList(FastListTag list) {
+    private static void upgradeEntityTreeList(FastListTag list, EquipRestoreLog equipLog) {
         int n = list.size();
         for (int i = 0; i < n; i++) {
             if (list.get(i) instanceof FastCompoundTag e) {
-                upgradeEntityTree(e);
+                upgradeEntityTree(e, equipLog);
             }
         }
     }
 
-    private static void upgradeEntityTree(FastCompoundTag entity) {
+    private static void upgradeEntityTree(FastCompoundTag entity, EquipRestoreLog equipLog) {
         FastListTag passengers = entity.getList("Passengers");
         if (passengers != null && !passengers.isEmpty()) {
-            upgradeEntityTreeList(passengers);
+            upgradeEntityTreeList(passengers, equipLog);
         }
-        upgradeEntity(entity);
+        upgradeEntity(entity, equipLog);
     }
 
-    private static void upgradeEntity(FastCompoundTag entity) {
+    private static void upgradeEntity(FastCompoundTag entity, EquipRestoreLog equipLog) {
         String rawId = entity.getString("id");
         String id = rawId == null ? "" : ensureNamespaced(rawId);
         if (rawId != null && !id.equals(rawId)) {
@@ -959,7 +1025,29 @@ public final class FastPath1_20_4 {
             fixAreaEffectCloud3818(entity);
         }
 
-        // Upgrade empty/present equipment fields (non-empty legacy equipment already bailed out).
+        // V4301 EquipmentFormatFix: snapshot raw 3700 ENTITY_EQUIPMENT fields before upgrading
+        // them to 3839 for FastPath1_20_6.fixEquipment43010; restored verbatim after 5141 finishes.
+        if (hasNonEmptyItemList(entity, "HandItems")) {
+            FastListTag hand = entity.getList("HandItems");
+            equipLog.save(entity, "HandItems", hand.copy());
+            upgradeItemList(hand);
+        }
+        if (hasNonEmptyItemList(entity, "ArmorItems")) {
+            FastListTag armor = entity.getList("ArmorItems");
+            equipLog.save(entity, "ArmorItems", armor.copy());
+            upgradeItemList(armor);
+        }
+        if (hasNonEmptyCompoundField(entity, "body_armor_item")) {
+            FastCompoundTag body = entity.getCompound("body_armor_item");
+            equipLog.save(entity, "body_armor_item", body.copy());
+            upgradeItem(body);
+        }
+        if (hasNonEmptyCompoundField(entity, "saddle")) {
+            FastCompoundTag saddle = entity.getCompound("saddle");
+            equipLog.save(entity, "saddle", saddle.copy());
+            upgradeItem(saddle);
+        }
+
         FastCompoundTag eq = entity.getCompound("equipment");
         if (eq != null) {
             for (String slot : ALL_EQUIP_SLOTS) {
@@ -981,13 +1069,13 @@ public final class FastPath1_20_4 {
             case "minecraft:falling_block" -> {
                 FastCompoundTag te = entity.getCompound("TileEntityData");
                 if (te != null) {
-                    upgradeBlockEntity(te);
+                    upgradeBlockEntity(te, equipLog);
                 }
             }
             case "minecraft:chest_minecart", "minecraft:hopper_minecart", "minecraft:chest_boat",
                     "minecraft:donkey", "minecraft:llama", "minecraft:mule", "minecraft:trader_llama" ->
                     upgradeItemList(entity.getList("Items"));
-            case "minecraft:spawner_minecart" -> upgradeSpawner(entity, "SpawnData", "SpawnPotentials");
+            case "minecraft:spawner_minecart" -> upgradeSpawner(entity, "SpawnData", "SpawnPotentials", equipLog);
             case "minecraft:allay", "minecraft:piglin", "minecraft:pillager" ->
                     upgradeItemList(entity.getList("Inventory"));
             case "minecraft:firework_rocket" -> upgradeItemField(entity, "FireworksItem");
@@ -1154,12 +1242,13 @@ public final class FastPath1_20_4 {
         return "minecraft:air".equals(id) || count == 0;
     }
 
-    private static void upgradeSpawner(FastCompoundTag owner, String sdKey, String spKey) {
+    private static void upgradeSpawner(
+            FastCompoundTag owner, String sdKey, String spKey, EquipRestoreLog equipLog) {
         FastCompoundTag sd = owner.getCompound(sdKey);
         if (sd != null) {
             FastCompoundTag ent = sd.getCompound("entity");
             if (ent != null) {
-                upgradeEntityTree(ent);
+                upgradeEntityTree(ent, equipLog);
             }
         }
         FastListTag sp = owner.getList(spKey);
@@ -1171,7 +1260,7 @@ public final class FastPath1_20_4 {
                     if (data != null) {
                         FastCompoundTag ent = data.getCompound("entity");
                         if (ent != null) {
-                            upgradeEntityTree(ent);
+                            upgradeEntityTree(ent, equipLog);
                         }
                     }
                 }
@@ -1183,7 +1272,7 @@ public final class FastPath1_20_4 {
     // Block entity upgrade 3700 -> 3839
     // -------------------------------------------------------------------------
 
-    private static void upgradeBlockEntity(FastCompoundTag be) {
+    private static void upgradeBlockEntity(FastCompoundTag be, EquipRestoreLog equipLog) {
         String rawId = be.getString("id");
         if (rawId == null) {
             return;
@@ -1212,7 +1301,7 @@ public final class FastPath1_20_4 {
                                 renameField(bee, "MinOccupationTicks", "min_ticks_in_hive");
                                 FastCompoundTag ed = bee.getCompound("entity_data");
                                 if (ed != null) {
-                                    upgradeEntityTree(ed);
+                                    upgradeEntityTree(ed, equipLog);
                                 }
                             }
                         }
@@ -1222,8 +1311,8 @@ public final class FastPath1_20_4 {
             case "minecraft:end_gateway" -> fixBlockPosField(be, "ExitPortal", "exit_portal");
             case "minecraft:banner" -> fixBannerPatterns3818_1(be);
             case "minecraft:trial_spawner" -> {
-                upgradeSpawner(be, "spawn_data", "spawn_potentials");
-                upgradeSpawner(be, "SpawnData", "SpawnPotentials");
+                upgradeSpawner(be, "spawn_data", "spawn_potentials", equipLog);
+                upgradeSpawner(be, "SpawnData", "SpawnPotentials", equipLog);
                 fixTrialSpawnerConfig3825(be);
             }
             case "minecraft:barrel", "minecraft:blast_furnace", "minecraft:brewing_stand",
@@ -1242,7 +1331,7 @@ public final class FastPath1_20_4 {
             case "minecraft:decorated_pot" -> upgradeItemField(be, "item");
             case "minecraft:jukebox" -> upgradeItemField(be, "RecordItem");
             case "minecraft:lectern" -> upgradeItemField(be, "Book");
-            case "minecraft:mob_spawner" -> upgradeSpawner(be, "SpawnData", "SpawnPotentials");
+            case "minecraft:mob_spawner" -> upgradeSpawner(be, "SpawnData", "SpawnPotentials", equipLog);
             default -> {
             }
         }

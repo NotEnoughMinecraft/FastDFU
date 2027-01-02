@@ -114,6 +114,34 @@ public final class FastStringTag implements FastTag {
         return this.value.equals(s.value);
     }
 
+    /**
+     * Checks whether {@code this} and {@code other} are guaranteed to produce identical Modified
+     * UTF-8 wire bytes (comparing raw bytes when both sides cache them, and requiring pure
+     * non-NUL ASCII when only one side caches raw bytes).
+     */
+    boolean isSameCanonical(FastStringTag other) {
+        if (this == other) {
+            return true;
+        }
+        byte[] a = this.rawMutf8;
+        byte[] b = other.rawMutf8;
+        if (a != null && b != null) {
+            return this.rawLen == other.rawLen
+                    && Arrays.equals(a, this.rawOff, this.rawOff + this.rawLen,
+                            b, other.rawOff, other.rawOff + other.rawLen);
+        }
+        if (!this.value.equals(other.value)) {
+            return false;
+        }
+        if (a != null) {
+            return this.rawLen == this.value.length() && this.value.indexOf('\0') < 0;
+        }
+        if (b != null) {
+            return other.rawLen == other.value.length() && other.value.indexOf('\0') < 0;
+        }
+        return true;
+    }
+
     @Override
     public FastStringTag copy() {
         return this;

@@ -70,6 +70,8 @@ public final class DfuPatchAgent {
     private static final String PAIR_INSTANCE_INTERNAL = "com/mojang/datafixers/util/Pair$Instance";
     private static final String LIST_CODEC_DECODER_STATE_INTERNAL = "com/mojang/serialization/codecs/ListCodec$DecoderState";
     private static final String PAIR_CODEC_INTERNAL = "com/mojang/serialization/codecs/PairCodec";
+    private static final String EITHER_CODEC_INTERNAL = "com/mojang/serialization/codecs/EitherCodec";
+    private static final String MAP_CODEC_CODEC_INTERNAL = "com/mojang/serialization/MapCodec$MapCodecCodec";
     private static final String NAMED_TYPE_CODEC_INTERNAL = "com/mojang/datafixers/types/templates/Named$NamedType$1";
     private static final String OPTICS_INTERNAL = "com/mojang/datafixers/optics/Optics";
     private static final String ADAPTER_INTERNAL = "com/mojang/datafixers/optics/Adapter";
@@ -99,6 +101,8 @@ public final class DfuPatchAgent {
     private static volatile boolean pairInstancePatched;
     private static volatile boolean listCodecDecoderStatePatched;
     private static volatile boolean pairCodecPatched;
+    private static volatile boolean eitherCodecPatched;
+    private static volatile boolean mapCodecCodecPatched;
     private static volatile boolean namedTypeCodecPatched;
     private static volatile boolean opticsClassPatched;
     private static volatile boolean adapterPatched;
@@ -150,6 +154,9 @@ public final class DfuPatchAgent {
     private static final ClassDesc CD_APPLICATIVE = ClassDesc.ofInternalName("com/mojang/datafixers/kinds/Applicative");
     private static final ClassDesc CD_IDF = ClassDesc.ofInternalName("com/mojang/datafixers/kinds/IdF");
     private static final ClassDesc CD_IDF_INSTANCE = ClassDesc.ofInternalName("com/mojang/datafixers/kinds/IdF$Instance");
+    private static final ClassDesc CD_FORGET = ClassDesc.ofInternalName("com/mojang/datafixers/optics/Forget");
+    private static final ClassDesc CD_FORGET_OPT = ClassDesc.ofInternalName("com/mojang/datafixers/optics/ForgetOpt");
+    private static final ClassDesc CD_REFORGET_C = ClassDesc.ofInternalName("com/mojang/datafixers/optics/ReForgetC");
     private static final ClassDesc CD_FORGET_INSTANCE = ClassDesc.ofInternalName("com/mojang/datafixers/optics/Forget$Instance");
     private static final ClassDesc CD_FORGET_OPT_INSTANCE = ClassDesc.ofInternalName("com/mojang/datafixers/optics/ForgetOpt$Instance");
     private static final ClassDesc CD_REFORGET_C_INSTANCE = ClassDesc.ofInternalName("com/mojang/datafixers/optics/ReForgetC$Instance");
@@ -183,6 +190,10 @@ public final class DfuPatchAgent {
     private static final ClassDesc CD_PAIR = ClassDesc.ofInternalName("com/mojang/datafixers/util/Pair");
     private static final ClassDesc CD_DYNAMIC_OPS = ClassDesc.ofInternalName("com/mojang/serialization/DynamicOps");
     private static final ClassDesc CD_DYNAMIC = ClassDesc.ofInternalName(DYNAMIC_INTERNAL);
+    private static final ClassDesc CD_OPTIONAL_DYNAMIC = ClassDesc.ofInternalName("com/mojang/serialization/OptionalDynamic");
+    private static final ClassDesc CD_MAP_LIKE = ClassDesc.ofInternalName("com/mojang/serialization/MapLike");
+    private static final ClassDesc CD_MAP_CODEC = ClassDesc.ofInternalName("com/mojang/serialization/MapCodec");
+    private static final ClassDesc CD_MAP_CODEC_CODEC = ClassDesc.ofInternalName(MAP_CODEC_CODEC_INTERNAL);
     private static final ClassDesc CD_CODEC = ClassDesc.ofInternalName("com/mojang/serialization/Codec");
     private static final ClassDesc CD_DATA_RESULT = ClassDesc.ofInternalName("com/mojang/serialization/DataResult");
     private static final ClassDesc CD_DATA_RESULT_SUCCESS = ClassDesc.ofInternalName("com/mojang/serialization/DataResult$Success");
@@ -191,6 +202,7 @@ public final class DfuPatchAgent {
     private static final ClassDesc CD_LIST_CODEC = ClassDesc.ofInternalName("com/mojang/serialization/codecs/ListCodec");
     private static final ClassDesc CD_LIST_CODEC_DECODER_STATE = ClassDesc.ofInternalName(LIST_CODEC_DECODER_STATE_INTERNAL);
     private static final ClassDesc CD_PAIR_CODEC = ClassDesc.ofInternalName(PAIR_CODEC_INTERNAL);
+    private static final ClassDesc CD_EITHER_CODEC = ClassDesc.ofInternalName(EITHER_CODEC_INTERNAL);
     private static final ClassDesc CD_STREAM = ClassDesc.ofInternalName("java/util/stream/Stream");
     private static final ClassDesc CD_STREAM_BUILDER = ClassDesc.ofInternalName("java/util/stream/Stream$Builder");
     private static final ClassDesc CD_MAP = ClassDesc.ofInternalName("java/util/Map");
@@ -433,6 +445,31 @@ public final class DfuPatchAgent {
         return next;
     }
 
+    /**
+     * Copy-on-write append/evict for small immutable {@code {k1, k2, val, ...}} cache arrays published
+     * via a single {@code volatile} reference. Never mutates {@code old}.
+     */
+    public static Object[] putCowTriple(Object[] old, Object key1, Object key2, Object value, int maxArrayLen) {
+        if (old == null) {
+            return new Object[] { key1, key2, value };
+        }
+        int len = old.length;
+        if (len < maxArrayLen) {
+            Object[] next = new Object[len + 3];
+            System.arraycopy(old, 0, next, 0, len);
+            next[len] = key1;
+            next[len + 1] = key2;
+            next[len + 2] = value;
+            return next;
+        }
+        Object[] next = new Object[maxArrayLen];
+        System.arraycopy(old, 3, next, 0, maxArrayLen - 3);
+        next[maxArrayLen - 3] = key1;
+        next[maxArrayLen - 2] = key2;
+        next[maxArrayLen - 1] = value;
+        return next;
+    }
+
     private DfuPatchAgent() {
     }
 
@@ -508,6 +545,14 @@ public final class DfuPatchAgent {
         return pairCodecPatched;
     }
 
+    public static boolean isEitherCodecPatched() {
+        return eitherCodecPatched;
+    }
+
+    public static boolean isMapCodecCodecPatched() {
+        return mapCodecCodecPatched;
+    }
+
     public static boolean isNamedTypeCodecPatched() {
         return namedTypeCodecPatched;
     }
@@ -571,6 +616,8 @@ public final class DfuPatchAgent {
                 || "com.mojang.datafixers.util.Pair$Instance".equals(binaryName)
                 || "com.mojang.serialization.codecs.ListCodec$DecoderState".equals(binaryName)
                 || "com.mojang.serialization.codecs.PairCodec".equals(binaryName)
+                || "com.mojang.serialization.codecs.EitherCodec".equals(binaryName)
+                || "com.mojang.serialization.MapCodec$MapCodecCodec".equals(binaryName)
                 || "com.mojang.datafixers.types.templates.Named$NamedType$1".equals(binaryName)
                 || "com.mojang.datafixers.optics.Optics".equals(binaryName)
                 || "com.mojang.datafixers.optics.Adapter".equals(binaryName)
@@ -728,6 +775,18 @@ public final class DfuPatchAgent {
                     && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchPairCodec", "true"))) {
                 byte[] patched = patchPairCodec(classfileBuffer);
                 pairCodecPatched = true;
+                return patched;
+            }
+            if (EITHER_CODEC_INTERNAL.equals(className)
+                    && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchEitherCodec", "true"))) {
+                byte[] patched = patchEitherCodec(classfileBuffer);
+                eitherCodecPatched = true;
+                return patched;
+            }
+            if (MAP_CODEC_CODEC_INTERNAL.equals(className)
+                    && !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchMapCodec", "true"))) {
+                byte[] patched = patchMapCodecCodec(classfileBuffer);
+                mapCodecCodecPatched = true;
                 return patched;
             }
             if (NAMED_TYPE_CODEC_INTERNAL.equals(className)
@@ -971,10 +1030,13 @@ public final class DfuPatchAgent {
 
         MethodTypeDesc compEval0Desc = MethodTypeDesc.of(CD_FUNCTION, CD_DYNAMIC_OPS);
         MethodTypeDesc compEval1Desc = MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS, CD_OBJECT);
-        MethodTypeDesc compiledForDesc = MethodTypeDesc.of(CD_FUNCTION_ARR, CD_DYNAMIC_OPS);
-        MethodTypeDesc applyImplDesc = MethodTypeDesc.of(CD_OBJECT, CD_COMP, CD_FUNCTION_ARR, CD_DYNAMIC_OPS, CD_OBJECT);
+        MethodTypeDesc flattenDesc = MethodTypeDesc.of(CD_POINT_FREE_ARR, CD_POINT_FREE_ARR);
+        MethodTypeDesc appendFlatDesc = MethodTypeDesc.of(
+                ClassDesc.ofDescriptor("V"), CD_POINT_FREE_ARR, CD_LIST, ClassDesc.ofDescriptor("I"));
+        MethodTypeDesc pairForDesc = MethodTypeDesc.of(CD_OBJECT_ARR, CD_DYNAMIC_OPS);
+        MethodTypeDesc applyImplDesc = MethodTypeDesc.of(CD_OBJECT, CD_POINT_FREE_ARR, CD_FUNCTION_ARR, CD_DYNAMIC_OPS, CD_OBJECT);
         DynamicCallSiteDesc applyCS = ftCallSite(CD_COMP, "fastdfu$apply", applyImplDesc,
-                MethodTypeDesc.of(CD_FUNCTION_TYPE, CD_COMP, CD_FUNCTION_ARR, CD_DYNAMIC_OPS));
+                MethodTypeDesc.of(CD_FUNCTION_TYPE, CD_POINT_FREE_ARR, CD_FUNCTION_ARR, CD_DYNAMIC_OPS));
 
         ClassTransform compTransform = ClassTransform.dropping(
                 ce -> isMethod(ce, "lambda$eval$0", compEval0Desc)
@@ -982,39 +1044,160 @@ public final class DfuPatchAgent {
                 .andThen(ClassTransform.endHandler(cb -> {
                     addEntryField(cb);
 
-                    // private Function[] fastdfu$compiledFor(DynamicOps ops)
+                    // private static void fastdfu$appendFlat(PointFree[] src, List out, int depth)
                     cb.withMethodBody(
-                            "fastdfu$compiledFor",
-                            compiledForDesc,
+                            "fastdfu$appendFlat",
+                            appendFlatDesc,
+                            ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC,
+                            code -> {
+                                Label loopStart = code.newLabel();
+                                Label loopDone = code.newLabel();
+                                Label addLeaf = code.newLabel();
+                                Label next = code.newLabel();
+
+                                code.iconst_0();
+                                code.istore(3);
+                                code.labelBinding(loopStart);
+                                code.iload(3);
+                                code.aload(0);
+                                code.arraylength();
+                                code.if_icmpge(loopDone);
+
+                                code.aload(0);
+                                code.iload(3);
+                                code.aaload();
+                                code.astore(4);
+                                code.aload(4);
+                                code.instanceOf(CD_COMP);
+                                code.ifeq(addLeaf);
+                                code.iload(2);
+                                code.ldc(16);
+                                code.if_icmpge(addLeaf);
+
+                                code.aload(4);
+                                code.checkcast(CD_COMP);
+                                code.getfield(CD_COMP, "functions", CD_POINT_FREE_ARR);
+                                code.aload(1);
+                                code.iload(2);
+                                code.iconst_1();
+                                code.iadd();
+                                code.invokestatic(CD_COMP, "fastdfu$appendFlat", appendFlatDesc);
+                                code.goto_(next);
+
+                                code.labelBinding(addLeaf);
+                                code.aload(1);
+                                code.aload(4);
+                                code.invokeinterface(CD_LIST, "add", MethodTypeDesc.of(ClassDesc.ofDescriptor("Z"), CD_OBJECT));
+                                code.pop();
+
+                                code.labelBinding(next);
+                                code.iinc(3, 1);
+                                code.goto_(loopStart);
+
+                                code.labelBinding(loopDone);
+                                code.return_();
+                            });
+
+                    // private static PointFree[] fastdfu$flatten(PointFree[] src)
+                    cb.withMethodBody(
+                            "fastdfu$flatten",
+                            flattenDesc,
+                            ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC,
+                            code -> {
+                                Label scanLoop = code.newLabel();
+                                Label foundNested = code.newLabel();
+                                Label noNested = code.newLabel();
+
+                                code.iconst_0();
+                                code.istore(1);
+                                code.labelBinding(scanLoop);
+                                code.iload(1);
+                                code.aload(0);
+                                code.arraylength();
+                                code.if_icmpge(noNested);
+                                code.aload(0);
+                                code.iload(1);
+                                code.aaload();
+                                code.instanceOf(CD_COMP);
+                                code.ifne(foundNested);
+                                code.iinc(1, 1);
+                                code.goto_(scanLoop);
+
+                                code.labelBinding(noNested);
+                                code.aload(0);
+                                code.areturn();
+
+                                code.labelBinding(foundNested);
+                                code.new_(CD_ARRAY_LIST);
+                                code.dup();
+                                code.aload(0);
+                                code.arraylength();
+                                code.iconst_4();
+                                code.iadd();
+                                code.invokespecial(CD_ARRAY_LIST, "<init>", MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), ClassDesc.ofDescriptor("I")));
+                                code.astore(2);
+                                code.aload(0);
+                                code.aload(2);
+                                code.iconst_0();
+                                code.invokestatic(CD_COMP, "fastdfu$appendFlat", appendFlatDesc);
+                                code.aload(2);
+                                code.aload(2);
+                                code.invokevirtual(CD_ARRAY_LIST, "size", MethodTypeDesc.of(ClassDesc.ofDescriptor("I")));
+                                code.anewarray(CD_POINT_FREE);
+                                code.invokevirtual(CD_ARRAY_LIST, "toArray", MethodTypeDesc.of(CD_OBJECT_ARR, CD_OBJECT_ARR));
+                                code.checkcast(CD_POINT_FREE_ARR);
+                                code.areturn();
+                            });
+
+                    // private Object[] fastdfu$pairFor(DynamicOps ops) -> {flat PointFree[], compiled Function[]}
+                    cb.withMethodBody(
+                            "fastdfu$pairFor",
+                            pairForDesc,
                             ClassFile.ACC_PRIVATE,
                             code -> {
                                 final int opsSlot = 1;
                                 final int entrySlot = 2;
-                                final int compiledSlot = 3;
+                                final int flatSlot = 3;
+                                final int compiledSlot = 4;
+                                final int pairSlot = 5;
                                 Label cacheMiss = code.newLabel();
 
                                 emitEntryLookup(code, CD_COMP, opsSlot, entrySlot, cacheMiss);
-                                code.checkcast(CD_FUNCTION_ARR);
+                                code.checkcast(CD_OBJECT_ARR);
                                 code.areturn();
 
                                 code.labelBinding(cacheMiss);
                                 code.aload(0);
                                 code.getfield(CD_COMP, "functions", CD_POINT_FREE_ARR);
+                                code.invokestatic(CD_COMP, "fastdfu$flatten", flattenDesc);
+                                code.astore(flatSlot);
+                                code.aload(flatSlot);
                                 code.arraylength();
                                 code.anewarray(CD_FUNCTION);
                                 code.astore(compiledSlot);
-                                emitEntryStore(code, CD_COMP, opsSlot, compiledSlot);
+                                code.iconst_2();
+                                code.anewarray(CD_OBJECT);
+                                code.dup();
+                                code.iconst_0();
+                                code.aload(flatSlot);
+                                code.aastore();
+                                code.dup();
+                                code.iconst_1();
                                 code.aload(compiledSlot);
+                                code.aastore();
+                                code.astore(pairSlot);
+                                emitEntryStore(code, CD_COMP, opsSlot, pairSlot);
+                                code.aload(pairSlot);
                                 code.areturn();
                             });
 
-                    // private static Object fastdfu$apply(Comp self, Function[] compiled, DynamicOps ops, Object input)
+                    // private static Object fastdfu$apply(PointFree[] flat, Function[] compiled, DynamicOps ops, Object input)
                     cb.withMethodBody(
                             "fastdfu$apply",
                             applyImplDesc,
                             ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC,
                             code -> {
-                                final int selfSlot = 0;
+                                final int flatSlot = 0;
                                 final int compiledSlot = 1;
                                 final int opsSlot = 2;
                                 final int inputSlot = 3;
@@ -1044,8 +1227,7 @@ public final class DfuPatchAgent {
                                 code.aload(fnSlot);
                                 code.ifnonnull(fnReady);
 
-                                code.aload(selfSlot);
-                                code.getfield(CD_COMP, "functions", CD_POINT_FREE_ARR);
+                                code.aload(flatSlot);
                                 code.iload(idxSlot);
                                 code.aaload();
                                 code.invokevirtual(CD_POINT_FREE, "evalCached", MethodTypeDesc.of(CD_FUNCTION));
@@ -1078,9 +1260,17 @@ public final class DfuPatchAgent {
                             ClassFile.ACC_PRIVATE,
                             code -> {
                                 code.aload(0);
-                                code.aload(0);
                                 code.aload(1);
-                                code.invokespecial(CD_COMP, "fastdfu$compiledFor", compiledForDesc);
+                                code.invokespecial(CD_COMP, "fastdfu$pairFor", pairForDesc);
+                                code.astore(2);
+                                code.aload(2);
+                                code.iconst_0();
+                                code.aaload();
+                                code.checkcast(CD_POINT_FREE_ARR);
+                                code.aload(2);
+                                code.iconst_1();
+                                code.aaload();
+                                code.checkcast(CD_FUNCTION_ARR);
                                 code.aload(1);
                                 code.invokedynamic(applyCS);
                                 code.areturn();
@@ -1273,6 +1463,7 @@ public final class DfuPatchAgent {
         ClassModel model = cf.parse(classBytes);
 
         MethodTypeDesc upCastDesc = MethodTypeDesc.of(CD_OPTIONAL, CD_TYPE_TOKEN);
+        MethodTypeDesc applyOpticDesc = MethodTypeDesc.of(CD_APP2, CD_TYPE_TOKEN, CD_APP, CD_APP2);
         MethodTypeDesc canonicalInitDesc = MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), CD_SET, CD_LIST);
         MethodTypeDesc elemGetterDesc = MethodTypeDesc.of(CD_TYPED_OPTIC_ELEMENT);
         MethodTypeDesc instanceOfDesc = MethodTypeDesc.of(ClassDesc.ofDescriptor("Z"), CD_COLLECTION, CD_TYPE_TOKEN);
@@ -1282,8 +1473,58 @@ public final class DfuPatchAgent {
         MethodTypeDesc putCowDesc = MethodTypeDesc.of(
                 CD_OBJECT_ARR, CD_OBJECT_ARR, CD_OBJECT, CD_OBJECT, ClassDesc.ofDescriptor("I"));
         final int maxArrayLen = UPCAST_MAX_SLOTS * 2;
+        final boolean useCompAppliedCache = !"false".equalsIgnoreCase(System.getProperty("fastdfu.patchOptics", "true"));
+
+        InvokeDynamicInstruction applyErrIndyInstr = null;
+        if (useCompAppliedCache) {
+            for (MethodModel m : model.methods()) {
+                if (m.methodName().stringValue().equals("apply")
+                        && m.methodType().stringValue().equals(applyOpticDesc.descriptorString())) {
+                    for (CodeElement el : m.code().orElseThrow()) {
+                        if (el instanceof InvokeDynamicInstruction indy) {
+                            applyErrIndyInstr = indy;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        final DynamicCallSiteDesc origApplyErrIndy = applyErrIndyInstr != null ? applyErrIndyInstr.invokedynamic().asSymbol() : null;
 
         ClassTransform transform = ((ClassTransform) (cb, ce) -> {
+            if (origApplyErrIndy != null && isMethod(ce, "apply", applyOpticDesc)) {
+                cb.withMethodBody("apply", applyOpticDesc, ClassFile.ACC_PUBLIC, code -> {
+                    Label notComp = code.newLabel();
+                    code.aload(0);
+                    code.aload(1);
+                    code.invokevirtual(CD_TYPED_OPTIC, "upCast", upCastDesc);
+                    code.invokedynamic(origApplyErrIndy);
+                    code.invokevirtual(CD_OPTIONAL, "orElseThrow", MethodTypeDesc.of(CD_OBJECT, CD_SUPPLIER));
+                    code.checkcast(CD_OPTIC);
+                    code.astore(4);
+
+                    code.aload(4);
+                    code.instanceOf(CD_COMPOSITION_OPTIC);
+                    code.ifeq(notComp);
+                    code.aload(4);
+                    code.checkcast(CD_COMPOSITION_OPTIC);
+                    code.aload(2);
+                    code.aload(3);
+                    code.invokevirtual(CD_COMPOSITION_OPTIC, "fastdfu$evalAndApply",
+                            MethodTypeDesc.of(CD_APP2, CD_APP, CD_APP2));
+                    code.areturn();
+
+                    code.labelBinding(notComp);
+                    code.aload(4);
+                    code.aload(2);
+                    code.invokeinterface(CD_OPTIC, "eval", MethodTypeDesc.of(CD_FUNCTION, CD_APP));
+                    code.aload(3);
+                    code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
+                    code.checkcast(CD_APP2);
+                    code.areturn();
+                });
+                return;
+            }
             if (isMethod(ce, "<init>", canonicalInitDesc)) {
                 MethodModel orig = (MethodModel) ce;
                 cb.transformMethod(orig, (mb, me) -> {
@@ -2295,6 +2536,9 @@ public final class DfuPatchAgent {
                 CD_OBJECT);
         final MethodTypeDesc ttInitDesc = MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), CD_TYPED);
         final MethodTypeDesc emptyInitDesc = MethodTypeDesc.of(ClassDesc.ofDescriptor("V"));
+        final MethodTypeDesc optOfDesc = MethodTypeDesc.of(CD_OBJECT, CD_OBJECT);
+        final DynamicCallSiteDesc optOfCS = ftCallSite(CD_TYPED, "fastdfu$optOf", optOfDesc,
+                MethodTypeDesc.of(CD_FUNCTION_TYPE));
         final int[] replaced = {0};
 
         ClassTransform transform = ((ClassTransform) (cb, ce) -> {
@@ -2317,6 +2561,14 @@ public final class DfuPatchAgent {
             for (int i = 0; i < profFields.length; i++) {
                 cb.withField(profFields[i], profDescs[i], acc);
             }
+            cb.withField("fastdfu$idForget", CD_FORGET, acc);
+            cb.withField("fastdfu$idForgetOpt", CD_FORGET_OPT, acc);
+            cb.withField("fastdfu$idReForgetC", CD_REFORGET_C, acc);
+            cb.withMethodBody("fastdfu$optOf", optOfDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC, code -> {
+                code.aload(0);
+                code.invokestatic(CD_OPTIONAL, "of", MethodTypeDesc.of(CD_OPTIONAL, CD_OBJECT));
+                code.areturn();
+            });
             cb.withMethodBody("<clinit>", emptyInitDesc, ClassFile.ACC_STATIC, code -> {
                 // Typed$1..$6 constructors only requireNonNull(this$0) and never read its fields.
                 code.new_(CD_TYPED);
@@ -2340,6 +2592,19 @@ public final class DfuPatchAgent {
                     code.invokespecial(profDescs[i], "<init>", emptyInitDesc);
                     code.putstatic(CD_TYPED, profFields[i], profDescs[i]);
                 }
+                code.invokestatic(CD_FUNCTION, "identity", MethodTypeDesc.of(CD_FUNCTION), true);
+                code.invokestatic(CD_OPTICS, "forget", MethodTypeDesc.of(CD_FORGET, CD_FUNCTION));
+                code.putstatic(CD_TYPED, "fastdfu$idForget", CD_FORGET);
+
+                code.invokedynamic(optOfCS);
+                code.invokestatic(CD_OPTICS, "forgetOpt", MethodTypeDesc.of(CD_FORGET_OPT, CD_FUNCTION));
+                code.putstatic(CD_TYPED, "fastdfu$idForgetOpt", CD_FORGET_OPT);
+
+                code.ldc("set");
+                code.invokestatic(CD_FUNCTION, "identity", MethodTypeDesc.of(CD_FUNCTION), true);
+                code.invokestatic(CD_EITHER, "left", MethodTypeDesc.of(CD_EITHER, CD_OBJECT));
+                code.invokestatic(CD_OPTICS, "reForgetC", MethodTypeDesc.of(CD_REFORGET_C, CD_STRING, CD_EITHER));
+                code.putstatic(CD_TYPED, "fastdfu$idReForgetC", CD_REFORGET_C);
                 code.return_();
             });
         }));
@@ -2351,6 +2616,12 @@ public final class DfuPatchAgent {
     }
 
     private static final class TypedAllocTransform implements java.lang.classfile.CodeTransform {
+        private static final int KIND_TT = 0;
+        private static final int KIND_PROF = 1;
+        private static final int KIND_FORGET = 2;
+        private static final int KIND_FORGET_OPT = 3;
+        private static final int KIND_REFORGET_C = 4;
+
         private final String[] ttOwners;
         private final String[] ttFields;
         private final String[] profOwners;
@@ -2358,8 +2629,8 @@ public final class DfuPatchAgent {
         private final ClassDesc[] profDescs;
         private final int[] replaced;
         private final List<CodeElement> buf = new ArrayList<>(6);
-        private int state; // 0=idle, 1=matched new, 2=matched dup, 3=matched aload_0 (tt only)
-        private boolean isTypeToken;
+        private int state; // 0=idle
+        private int kind;
         private int matchIdx;
         private String matchOwner;
 
@@ -2385,12 +2656,12 @@ public final class DfuPatchAgent {
                 buf.add(el);
                 return;
             }
-            if (state == 1 && el instanceof StackInstruction si && si.opcode() == Opcode.DUP) {
-                buf.add(el);
-                state = 2;
-                return;
-            }
-            if (isTypeToken) {
+            if (kind == KIND_TT) {
+                if (state == 1 && el instanceof StackInstruction si && si.opcode() == Opcode.DUP) {
+                    buf.add(el);
+                    state = 2;
+                    return;
+                }
                 if (state == 2 && el instanceof LoadInstruction li
                         && li.typeKind() == TypeKind.REFERENCE && li.slot() == 0) {
                     buf.add(el);
@@ -2408,7 +2679,12 @@ public final class DfuPatchAgent {
                     reset();
                     return;
                 }
-            } else {
+            } else if (kind == KIND_PROF) {
+                if (state == 1 && el instanceof StackInstruction si && si.opcode() == Opcode.DUP) {
+                    buf.add(el);
+                    state = 2;
+                    return;
+                }
                 if (state == 2 && el instanceof InvokeInstruction ii
                         && ii.opcode() == Opcode.INVOKESPECIAL
                         && ii.owner().asInternalName().equals(matchOwner)
@@ -2416,6 +2692,56 @@ public final class DfuPatchAgent {
                         && ii.type().stringValue().equals("()V")) {
                     emitBufferedLines(code);
                     code.getstatic(CD_TYPED, profFields[matchIdx], profDescs[matchIdx]);
+                    replaced[0]++;
+                    reset();
+                    return;
+                }
+            } else if (kind == KIND_FORGET) {
+                if (state == 1 && el instanceof InvokeInstruction ii
+                        && ii.opcode() == Opcode.INVOKESTATIC
+                        && ii.owner().asInternalName().equals(OPTICS_INTERNAL)
+                        && ii.name().stringValue().equals("forget")
+                        && ii.type().stringValue().equals("(Ljava/util/function/Function;)Lcom/mojang/datafixers/optics/Forget;")) {
+                    emitBufferedLines(code);
+                    code.getstatic(CD_TYPED, "fastdfu$idForget", CD_FORGET);
+                    replaced[0]++;
+                    reset();
+                    return;
+                }
+            } else if (kind == KIND_FORGET_OPT) {
+                if (state == 1 && el instanceof InvokeInstruction ii
+                        && ii.opcode() == Opcode.INVOKESTATIC
+                        && ii.owner().asInternalName().equals(OPTICS_INTERNAL)
+                        && ii.name().stringValue().equals("forgetOpt")
+                        && ii.type().stringValue().equals("(Ljava/util/function/Function;)Lcom/mojang/datafixers/optics/ForgetOpt;")) {
+                    emitBufferedLines(code);
+                    code.getstatic(CD_TYPED, "fastdfu$idForgetOpt", CD_FORGET_OPT);
+                    replaced[0]++;
+                    reset();
+                    return;
+                }
+            } else if (kind == KIND_REFORGET_C) {
+                if (state == 1 && isFunctionIdentity(el)) {
+                    buf.add(el);
+                    state = 2;
+                    return;
+                }
+                if (state == 2 && el instanceof InvokeInstruction ii
+                        && ii.opcode() == Opcode.INVOKESTATIC
+                        && ii.owner().asInternalName().equals(EITHER_INTERNAL)
+                        && ii.name().stringValue().equals("left")
+                        && ii.type().stringValue().equals("(Ljava/lang/Object;)Lcom/mojang/datafixers/util/Either;")) {
+                    buf.add(el);
+                    state = 3;
+                    return;
+                }
+                if (state == 3 && el instanceof InvokeInstruction ii
+                        && ii.opcode() == Opcode.INVOKESTATIC
+                        && ii.owner().asInternalName().equals(OPTICS_INTERNAL)
+                        && ii.name().stringValue().equals("reForgetC")
+                        && ii.type().stringValue().equals("(Ljava/lang/String;Lcom/mojang/datafixers/util/Either;)Lcom/mojang/datafixers/optics/ReForgetC;")) {
+                    emitBufferedLines(code);
+                    code.getstatic(CD_TYPED, "fastdfu$idReForgetC", CD_REFORGET_C);
                     replaced[0]++;
                     reset();
                     return;
@@ -2437,7 +2763,7 @@ public final class DfuPatchAgent {
                 if (ttIdx >= 0) {
                     buf.add(el);
                     state = 1;
-                    isTypeToken = true;
+                    kind = KIND_TT;
                     matchIdx = ttIdx;
                     matchOwner = owner;
                     return;
@@ -2446,13 +2772,55 @@ public final class DfuPatchAgent {
                 if (profIdx >= 0) {
                     buf.add(el);
                     state = 1;
-                    isTypeToken = false;
+                    kind = KIND_PROF;
                     matchIdx = profIdx;
                     matchOwner = owner;
                     return;
                 }
             }
+            if (isFunctionIdentity(el)) {
+                buf.add(el);
+                state = 1;
+                kind = KIND_FORGET;
+                return;
+            }
+            if (isOptionalOfIndy(el)) {
+                buf.add(el);
+                state = 1;
+                kind = KIND_FORGET_OPT;
+                return;
+            }
+            if (el instanceof java.lang.classfile.instruction.ConstantInstruction.LoadConstantInstruction lci
+                    && "set".equals(lci.constantValue())) {
+                buf.add(el);
+                state = 1;
+                kind = KIND_REFORGET_C;
+                return;
+            }
             code.with(el);
+        }
+
+        private static boolean isFunctionIdentity(CodeElement el) {
+            return el instanceof InvokeInstruction ii
+                    && ii.opcode() == Opcode.INVOKESTATIC
+                    && ii.owner().asInternalName().equals("java/util/function/Function")
+                    && ii.name().stringValue().equals("identity")
+                    && ii.type().stringValue().equals("()Ljava/util/function/Function;");
+        }
+
+        private static boolean isOptionalOfIndy(CodeElement el) {
+            if (!(el instanceof InvokeDynamicInstruction indy)) {
+                return false;
+            }
+            if (!indy.name().stringValue().equals("apply")
+                    || !indy.type().stringValue().equals("()Ljava/util/function/Function;")) {
+                return false;
+            }
+            var args = indy.bootstrapArgs();
+            return args.size() >= 2
+                    && args.get(1) instanceof DirectMethodHandleDesc dmh
+                    && dmh.owner().descriptorString().equals("Ljava/util/Optional;")
+                    && dmh.methodName().equals("of");
         }
 
         private void emitBufferedLines(CodeBuilder code) {
@@ -3372,6 +3740,10 @@ public final class DfuPatchAgent {
                             "fastdfu$toTrav",
                             CD_OBJECT,
                             ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
+                    cb.withField(
+                            "fastdfu$appliedCache",
+                            CD_OBJECT_ARR,
+                            ClassFile.ACC_PRIVATE | ClassFile.ACC_VOLATILE | ClassFile.ACC_TRANSIENT);
 
                     cb.withMethodBody("fastdfu$applyChain", chainImplDesc, ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC, code -> {
                         final int fnsSlot = 0;
@@ -3542,6 +3914,82 @@ public final class DfuPatchAgent {
                         code.aload(4);
                         code.areturn();
                     });
+
+                    // Copy-on-write immutable {prof, app2, result} cache (identity match on both keys).
+                    cb.withMethodBody(
+                            "fastdfu$evalAndApply",
+                            MethodTypeDesc.of(CD_APP2, CD_APP, CD_APP2),
+                            ClassFile.ACC_PUBLIC,
+                            code -> {
+                                final int profSlot = 1;
+                                final int app2Slot = 2;
+                                final int cacheSlot = 3;
+                                final int idxSlot = 4;
+                                final int builtSlot = 5;
+                                MethodTypeDesc putTripleDesc = MethodTypeDesc.of(
+                                        CD_OBJECT_ARR, CD_OBJECT_ARR, CD_OBJECT, CD_OBJECT, CD_OBJECT, ClassDesc.ofDescriptor("I"));
+                                Label scanLoop = code.newLabel();
+                                Label nextTriple = code.newLabel();
+                                Label miss = code.newLabel();
+
+                                code.aload(0);
+                                code.getfield(CD_COMPOSITION_OPTIC, "fastdfu$appliedCache", CD_OBJECT_ARR);
+                                code.astore(cacheSlot);
+                                code.aload(cacheSlot);
+                                code.ifnull(miss);
+
+                                code.iconst_0();
+                                code.istore(idxSlot);
+                                code.labelBinding(scanLoop);
+                                code.iload(idxSlot);
+                                code.aload(cacheSlot);
+                                code.arraylength();
+                                code.if_icmpge(miss);
+
+                                code.aload(cacheSlot);
+                                code.iload(idxSlot);
+                                code.aaload();
+                                code.aload(profSlot);
+                                code.if_acmpne(nextTriple);
+                                code.aload(cacheSlot);
+                                code.iload(idxSlot);
+                                code.iconst_1();
+                                code.iadd();
+                                code.aaload();
+                                code.aload(app2Slot);
+                                code.if_acmpne(nextTriple);
+                                code.aload(cacheSlot);
+                                code.iload(idxSlot);
+                                code.iconst_2();
+                                code.iadd();
+                                code.aaload();
+                                code.checkcast(CD_APP2);
+                                code.areturn();
+
+                                code.labelBinding(nextTriple);
+                                code.iinc(idxSlot, 3);
+                                code.goto_(scanLoop);
+
+                                code.labelBinding(miss);
+                                code.aload(0);
+                                code.aload(profSlot);
+                                code.invokevirtual(CD_COMPOSITION_OPTIC, "eval", evalDesc);
+                                code.aload(app2Slot);
+                                code.invokeinterface(CD_FUNCTION, "apply", MethodTypeDesc.of(CD_OBJECT, CD_OBJECT));
+                                code.checkcast(CD_APP2);
+                                code.astore(builtSlot);
+
+                                code.aload(0);
+                                code.aload(cacheSlot);
+                                code.aload(profSlot);
+                                code.aload(app2Slot);
+                                code.aload(builtSlot);
+                                code.ldc(24);
+                                code.invokestatic(CD_AGENT, "putCowTriple", putTripleDesc);
+                                code.putfield(CD_COMPOSITION_OPTIC, "fastdfu$appliedCache", CD_OBJECT_ARR);
+                                code.aload(builtSlot);
+                                code.areturn();
+                            });
                 }));
         return cf.transformClass(model, transform);
     }
@@ -4029,34 +4477,323 @@ public final class DfuPatchAgent {
         ClassModel model = cf.parse(classBytes);
 
         MethodTypeDesc convertDesc = MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS, CD_DYNAMIC_OPS, CD_OBJECT);
-        ClassTransform transform = ClassTransform.dropping(
-                ce -> isMethod(ce, "convert", convertDesc))
-                .andThen(ClassTransform.endHandler(cb -> cb.withMethodBody(
-                        "convert",
-                        convertDesc,
-                        ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
-                        code -> {
-                            Label same = code.newLabel();
-                            Label diff = code.newLabel();
-                            code.aload(0);
-                            code.aload(1);
-                            code.if_acmpeq(same);
-                            code.aload(0);
-                            code.aload(1);
-                            code.invokestatic(CD_OBJECTS, "equals",
-                                    MethodTypeDesc.of(ClassDesc.ofDescriptor("Z"), CD_OBJECT, CD_OBJECT));
-                            code.ifeq(diff);
+        MethodTypeDesc getDesc = MethodTypeDesc.of(CD_OPTIONAL_DYNAMIC, CD_STRING);
+        MethodTypeDesc get0Desc = MethodTypeDesc.of(CD_DATA_RESULT, CD_STRING, CD_MAP_LIKE);
+        InvokeDynamicInstruction flatMapIndyInstr = null;
+        InvokeDynamicInstruction errIndyInstr = null;
+        for (MethodModel m : model.methods()) {
+            if (m.methodName().stringValue().equals("get")
+                    && m.methodType().stringValue().equals(getDesc.descriptorString())) {
+                for (CodeElement el : m.code().orElseThrow()) {
+                    if (el instanceof InvokeDynamicInstruction indy) {
+                        flatMapIndyInstr = indy;
+                        break;
+                    }
+                }
+            } else if (m.methodName().stringValue().equals("lambda$get$0")
+                    && m.methodType().stringValue().equals(get0Desc.descriptorString())) {
+                for (CodeElement el : m.code().orElseThrow()) {
+                    if (el instanceof InvokeDynamicInstruction indy) {
+                        errIndyInstr = indy;
+                        break;
+                    }
+                }
+            }
+        }
+        final DynamicCallSiteDesc origFlatMapIndy = flatMapIndyInstr != null ? flatMapIndyInstr.invokedynamic().asSymbol() : null;
+        final DynamicCallSiteDesc origErrIndy = errIndyInstr != null ? errIndyInstr.invokedynamic().asSymbol() : null;
 
-                            code.labelBinding(same);
+        ClassTransform transform = ClassTransform.dropping(
+                ce -> isMethod(ce, "convert", convertDesc)
+                        || (origFlatMapIndy != null && origErrIndy != null && isMethod(ce, "get", getDesc)))
+                .andThen(ClassTransform.endHandler(cb -> {
+                    cb.withMethodBody(
+                            "convert",
+                            convertDesc,
+                            ClassFile.ACC_PUBLIC | ClassFile.ACC_STATIC,
+                            code -> {
+                                Label same = code.newLabel();
+                                Label diff = code.newLabel();
+                                code.aload(0);
+                                code.aload(1);
+                                code.if_acmpeq(same);
+                                code.aload(0);
+                                code.aload(1);
+                                code.invokestatic(CD_OBJECTS, "equals",
+                                        MethodTypeDesc.of(ClassDesc.ofDescriptor("Z"), CD_OBJECT, CD_OBJECT));
+                                code.ifeq(diff);
+
+                                code.labelBinding(same);
+                                code.aload(2);
+                                code.areturn();
+
+                                code.labelBinding(diff);
+                                code.aload(0);
+                                code.aload(1);
+                                code.aload(2);
+                                code.invokeinterface(CD_DYNAMIC_OPS, "convertTo",
+                                        MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS, CD_OBJECT));
+                                code.areturn();
+                            });
+
+                    if (origFlatMapIndy != null && origErrIndy != null) {
+                        // Direct DataResult.Success unwrap skips Dynamic$$Lambda#7, flatMap, and addLifecycle.
+                        cb.withMethodBody("get", getDesc, ClassFile.ACC_PUBLIC, code -> {
+                            Label slow = code.newLabel();
+                            Label missing = code.newLabel();
+                            code.aload(0);
+                            code.getfield(CD_DYNAMIC, "ops", CD_DYNAMIC_OPS);
+                            code.aload(0);
+                            code.getfield(CD_DYNAMIC, "value", CD_OBJECT);
+                            code.invokeinterface(CD_DYNAMIC_OPS, "getMap", MethodTypeDesc.of(CD_DATA_RESULT, CD_OBJECT));
+                            code.astore(2);
+
                             code.aload(2);
+                            code.instanceOf(CD_DATA_RESULT_SUCCESS);
+                            code.ifeq(slow);
+
+                            code.aload(2);
+                            code.checkcast(CD_DATA_RESULT_SUCCESS);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "value", MethodTypeDesc.of(CD_OBJECT));
+                            code.checkcast(CD_MAP_LIKE);
+                            code.aload(1);
+                            code.invokeinterface(CD_MAP_LIKE, "get", MethodTypeDesc.of(CD_OBJECT, CD_STRING));
+                            code.astore(3);
+
+                            code.aload(3);
+                            code.ifnull(missing);
+
+                            code.new_(CD_OPTIONAL_DYNAMIC);
+                            code.dup();
+                            code.aload(0);
+                            code.getfield(CD_DYNAMIC, "ops", CD_DYNAMIC_OPS);
+                            code.new_(CD_DYNAMIC);
+                            code.dup();
+                            code.aload(0);
+                            code.getfield(CD_DYNAMIC, "ops", CD_DYNAMIC_OPS);
+                            code.aload(3);
+                            code.invokespecial(CD_DYNAMIC, "<init>",
+                                    MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), CD_DYNAMIC_OPS, CD_OBJECT));
+                            code.invokestatic(CD_DATA_RESULT, "success", MethodTypeDesc.of(CD_DATA_RESULT, CD_OBJECT), true);
+                            code.invokespecial(CD_OPTIONAL_DYNAMIC, "<init>",
+                                    MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), CD_DYNAMIC_OPS, CD_DATA_RESULT));
                             code.areturn();
 
-                            code.labelBinding(diff);
+                            code.labelBinding(missing);
+                            code.new_(CD_OPTIONAL_DYNAMIC);
+                            code.dup();
+                            code.aload(0);
+                            code.getfield(CD_DYNAMIC, "ops", CD_DYNAMIC_OPS);
                             code.aload(0);
                             code.aload(1);
+                            code.invokedynamic(origErrIndy);
+                            code.invokestatic(CD_DATA_RESULT, "error", MethodTypeDesc.of(CD_DATA_RESULT, CD_SUPPLIER), true);
+                            code.invokespecial(CD_OPTIONAL_DYNAMIC, "<init>",
+                                    MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), CD_DYNAMIC_OPS, CD_DATA_RESULT));
+                            code.areturn();
+
+                            code.labelBinding(slow);
+                            code.new_(CD_OPTIONAL_DYNAMIC);
+                            code.dup();
+                            code.aload(0);
+                            code.getfield(CD_DYNAMIC, "ops", CD_DYNAMIC_OPS);
                             code.aload(2);
-                            code.invokeinterface(CD_DYNAMIC_OPS, "convertTo",
-                                    MethodTypeDesc.of(CD_OBJECT, CD_DYNAMIC_OPS, CD_OBJECT));
+                            code.aload(0);
+                            code.aload(1);
+                            code.invokedynamic(origFlatMapIndy);
+                            code.invokeinterface(CD_DATA_RESULT, "flatMap", MethodTypeDesc.of(CD_DATA_RESULT, CD_FUNCTION));
+                            code.invokespecial(CD_OPTIONAL_DYNAMIC, "<init>",
+                                    MethodTypeDesc.of(ClassDesc.ofDescriptor("V"), CD_DYNAMIC_OPS, CD_DATA_RESULT));
+                            code.areturn();
+                        });
+                    }
+                }));
+        return cf.transformClass(model, transform);
+    }
+
+    static byte[] patchEitherCodec(byte[] classBytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(classBytes);
+
+        MethodTypeDesc decodeDesc = MethodTypeDesc.of(CD_DATA_RESULT, CD_DYNAMIC_OPS, CD_OBJECT);
+        List<DynamicCallSiteDesc> indys = new ArrayList<>(3);
+        for (MethodModel m : model.methods()) {
+            if (m.methodName().stringValue().equals("decode")
+                    && m.methodType().stringValue().equals(decodeDesc.descriptorString())) {
+                for (CodeElement el : m.code().orElseThrow()) {
+                    if (el instanceof InvokeDynamicInstruction indy) {
+                        indys.add(indy.invokedynamic().asSymbol());
+                    }
+                }
+            }
+        }
+        if (indys.size() != 3) {
+            throw new IllegalStateException("Expected 3 invokedynamic sites in EitherCodec.decode, found " + indys.size());
+        }
+        final DynamicCallSiteDesc leftMapIndy = indys.get(0);
+        final DynamicCallSiteDesc rightMapIndy = indys.get(1);
+        final DynamicCallSiteDesc errIndy = indys.get(2);
+
+        ClassTransform transform = ClassTransform.dropping(
+                ce -> isMethod(ce, "decode", decodeDesc))
+                .andThen(ClassTransform.endHandler(cb -> cb.withMethodBody(
+                        "decode",
+                        decodeDesc,
+                        ClassFile.ACC_PUBLIC,
+                        code -> {
+                            Label r1Slow = code.newLabel();
+                            Label r2Slow = code.newLabel();
+                            Label checkR2Partial = code.newLabel();
+                            Label bothErr = code.newLabel();
+
+                            code.aload(0);
+                            code.getfield(CD_EITHER_CODEC, "first", CD_CODEC);
+                            code.aload(1);
+                            code.aload(2);
+                            code.invokeinterface(CD_CODEC, "decode", decodeDesc);
+                            code.astore(3);
+
+                            code.aload(3);
+                            code.instanceOf(CD_DATA_RESULT_SUCCESS);
+                            code.ifeq(r1Slow);
+                            code.aload(3);
+                            code.checkcast(CD_DATA_RESULT_SUCCESS);
+                            code.astore(4);
+                            code.aload(4);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "value", MethodTypeDesc.of(CD_OBJECT));
+                            code.checkcast(CD_PAIR);
+                            code.astore(5);
+                            code.aload(5);
+                            code.invokevirtual(CD_PAIR, "getFirst", MethodTypeDesc.of(CD_OBJECT));
+                            code.invokestatic(CD_EITHER, "left", MethodTypeDesc.of(CD_EITHER, CD_OBJECT));
+                            code.aload(5);
+                            code.invokevirtual(CD_PAIR, "getSecond", MethodTypeDesc.of(CD_OBJECT));
+                            code.invokestatic(CD_PAIR, "of", MethodTypeDesc.of(CD_PAIR, CD_OBJECT, CD_OBJECT));
+                            code.aload(4);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "lifecycle", MethodTypeDesc.of(CD_LIFECYCLE));
+                            code.invokestatic(CD_DATA_RESULT, "success", MethodTypeDesc.of(CD_DATA_RESULT, CD_OBJECT, CD_LIFECYCLE), true);
+                            code.areturn();
+
+                            code.labelBinding(r1Slow);
+                            code.aload(3);
+                            code.invokedynamic(leftMapIndy);
+                            code.invokeinterface(CD_DATA_RESULT, "map", MethodTypeDesc.of(CD_DATA_RESULT, CD_FUNCTION));
+                            code.astore(3);
+
+                            code.aload(0);
+                            code.getfield(CD_EITHER_CODEC, "second", CD_CODEC);
+                            code.aload(1);
+                            code.aload(2);
+                            code.invokeinterface(CD_CODEC, "decode", decodeDesc);
+                            code.astore(4);
+
+                            code.aload(4);
+                            code.instanceOf(CD_DATA_RESULT_SUCCESS);
+                            code.ifeq(r2Slow);
+                            code.aload(4);
+                            code.checkcast(CD_DATA_RESULT_SUCCESS);
+                            code.astore(5);
+                            code.aload(5);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "value", MethodTypeDesc.of(CD_OBJECT));
+                            code.checkcast(CD_PAIR);
+                            code.astore(6);
+                            code.aload(6);
+                            code.invokevirtual(CD_PAIR, "getFirst", MethodTypeDesc.of(CD_OBJECT));
+                            code.invokestatic(CD_EITHER, "right", MethodTypeDesc.of(CD_EITHER, CD_OBJECT));
+                            code.aload(6);
+                            code.invokevirtual(CD_PAIR, "getSecond", MethodTypeDesc.of(CD_OBJECT));
+                            code.invokestatic(CD_PAIR, "of", MethodTypeDesc.of(CD_PAIR, CD_OBJECT, CD_OBJECT));
+                            code.aload(5);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "lifecycle", MethodTypeDesc.of(CD_LIFECYCLE));
+                            code.invokestatic(CD_DATA_RESULT, "success", MethodTypeDesc.of(CD_DATA_RESULT, CD_OBJECT, CD_LIFECYCLE), true);
+                            code.areturn();
+
+                            code.labelBinding(r2Slow);
+                            code.aload(4);
+                            code.invokedynamic(rightMapIndy);
+                            code.invokeinterface(CD_DATA_RESULT, "map", MethodTypeDesc.of(CD_DATA_RESULT, CD_FUNCTION));
+                            code.astore(4);
+
+                            code.aload(3);
+                            code.invokeinterface(CD_DATA_RESULT, "hasResultOrPartial", MethodTypeDesc.of(ClassDesc.ofDescriptor("Z")));
+                            code.ifeq(checkR2Partial);
+                            code.aload(3);
+                            code.areturn();
+
+                            code.labelBinding(checkR2Partial);
+                            code.aload(4);
+                            code.invokeinterface(CD_DATA_RESULT, "hasResultOrPartial", MethodTypeDesc.of(ClassDesc.ofDescriptor("Z")));
+                            code.ifeq(bothErr);
+                            code.aload(4);
+                            code.areturn();
+
+                            code.labelBinding(bothErr);
+                            code.aload(3);
+                            code.aload(4);
+                            code.invokedynamic(errIndy);
+                            code.invokestatic(CD_DATA_RESULT, "error", MethodTypeDesc.of(CD_DATA_RESULT, CD_SUPPLIER), true);
+                            code.areturn();
+                        })));
+        return cf.transformClass(model, transform);
+    }
+
+    static byte[] patchMapCodecCodec(byte[] classBytes) {
+        ClassFile cf = ClassFile.of();
+        ClassModel model = cf.parse(classBytes);
+
+        MethodTypeDesc decodeDesc = MethodTypeDesc.of(CD_DATA_RESULT, CD_DYNAMIC_OPS, CD_OBJECT);
+        InvokeDynamicInstruction decodeIndyInstr = null;
+        for (MethodModel m : model.methods()) {
+            if (m.methodName().stringValue().equals("decode")
+                    && m.methodType().stringValue().equals(decodeDesc.descriptorString())) {
+                for (CodeElement el : m.code().orElseThrow()) {
+                    if (el instanceof InvokeDynamicInstruction indy) {
+                        decodeIndyInstr = indy;
+                        break;
+                    }
+                }
+            }
+        }
+        if (decodeIndyInstr == null) {
+            throw new IllegalStateException("Expected invokedynamic in MapCodec$MapCodecCodec.decode");
+        }
+        final DynamicCallSiteDesc origDecodeIndy = decodeIndyInstr.invokedynamic().asSymbol();
+
+        ClassTransform transform = ClassTransform.dropping(
+                ce -> isMethod(ce, "decode", decodeDesc))
+                .andThen(ClassTransform.endHandler(cb -> cb.withMethodBody(
+                        "decode",
+                        decodeDesc,
+                        ClassFile.ACC_PUBLIC,
+                        code -> {
+                            Label slow = code.newLabel();
+                            code.aload(0);
+                            code.getfield(CD_MAP_CODEC_CODEC, "codec", CD_MAP_CODEC);
+                            code.aload(1);
+                            code.aload(2);
+                            code.invokevirtual(CD_MAP_CODEC, "compressedDecode", decodeDesc);
+                            code.astore(3);
+
+                            code.aload(3);
+                            code.instanceOf(CD_DATA_RESULT_SUCCESS);
+                            code.ifeq(slow);
+                            code.aload(3);
+                            code.checkcast(CD_DATA_RESULT_SUCCESS);
+                            code.astore(4);
+                            code.aload(4);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "value", MethodTypeDesc.of(CD_OBJECT));
+                            code.aload(2);
+                            code.invokestatic(CD_PAIR, "of", MethodTypeDesc.of(CD_PAIR, CD_OBJECT, CD_OBJECT));
+                            code.aload(4);
+                            code.invokevirtual(CD_DATA_RESULT_SUCCESS, "lifecycle", MethodTypeDesc.of(CD_LIFECYCLE));
+                            code.invokestatic(CD_DATA_RESULT, "success", MethodTypeDesc.of(CD_DATA_RESULT, CD_OBJECT, CD_LIFECYCLE), true);
+                            code.areturn();
+
+                            code.labelBinding(slow);
+                            code.aload(3);
+                            code.aload(2);
+                            code.invokedynamic(origDecodeIndy);
+                            code.invokeinterface(CD_DATA_RESULT, "map", MethodTypeDesc.of(CD_DATA_RESULT, CD_FUNCTION));
                             code.areturn();
                         })));
         return cf.transformClass(model, transform);
