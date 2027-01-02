@@ -229,6 +229,16 @@ public final class FastListTag implements FastTag {
     }
 
     /**
+     * Copies this list with backing capacity {@code max(size, minCapacity)} so callers appending
+     * a known number of elements avoid an immediate resize copy.
+     */
+    FastListTag shallowCopyWithCapacity(int minCapacity) {
+        int cap = Math.max(size, minCapacity);
+        FastTag[] copied = cap == 0 ? EMPTY_ELEMENTS : Arrays.copyOf(elements, cap);
+        return new FastListTag(copied, size, emptyElementType, cachedRawType);
+    }
+
+    /**
      * Returns direct backing array reference for internal zero-alloc iteration (valid for indices {@code 0..size-1}).
      */
     FastTag[] rawElements() {

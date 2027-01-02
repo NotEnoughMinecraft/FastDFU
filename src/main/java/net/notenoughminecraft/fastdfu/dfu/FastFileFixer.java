@@ -216,6 +216,8 @@ public final class FastFileFixer {
         }
 
         boolean tryHardLink = true;
+        Set<Path> createdDirs = new HashSet<>();
+        createdDirs.add(dst);
         try (Stream<Path> walk = Files.walk(src)) {
             List<Path> paths = walk.toList();
             for (Path p : paths) {
@@ -229,15 +231,13 @@ public final class FastFileFixer {
                 }
                 Path target = dst.resolve(rel);
                 if (Files.isDirectory(p, LinkOption.NOFOLLOW_LINKS)) {
-                    Files.createDirectories(target);
+                    ensureDirectory(target, createdDirs);
                 } else if (Files.isSymbolicLink(p)) {
+                    ensureDirectory(target.getParent(), createdDirs);
                     Path linkTarget = Files.readSymbolicLink(p);
                     Files.createSymbolicLink(target, linkTarget);
                 } else if (Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS)) {
-                    Path parent = target.getParent();
-                    if (parent != null) {
-                        Files.createDirectories(parent);
-                    }
+                    ensureDirectory(target.getParent(), createdDirs);
                     if (tryHardLink) {
                         try {
                             Files.createLink(target, p);
@@ -272,6 +272,7 @@ public final class FastFileFixer {
             long epochMillis,
             boolean allowFastPath) throws IOException {
         long start = System.nanoTime();
+        double initBeforeMs = StandaloneDfu.initMs();
         LegacyStructureIndex legacyIndex = new LegacyStructureIndex();
         Set<Integer> observedVersions = new HashSet<>();
         Map<String, String> dimGenerators = new HashMap<>();
@@ -284,7 +285,7 @@ public final class FastFileFixer {
                     legacyIndex,
                     dimGenerators,
                     observedVersions,
-                    (System.nanoTime() - start) / 1_000_000.0);
+                    elapsedFileFixMs(start, initBeforeMs));
         }
 
         FastCompoundTag rawLevelRootFast = readCompressedFastTag(levelDatPath, LEVEL_READ_MAX_BYTES);
@@ -350,7 +351,7 @@ public final class FastFileFixer {
                     legacyIndex,
                     dimGenerators,
                     observedVersions,
-                    (System.nanoTime() - start) / 1_000_000.0);
+                    elapsedFileFixMs(start, initBeforeMs));
         }
 
         // Fast no-DFU generator extraction when no file fixes are needed (e.g., 26.4.1 worlds).
@@ -362,7 +363,7 @@ public final class FastFileFixer {
                     legacyIndex,
                     dimGenerators,
                     observedVersions,
-                    (System.nanoTime() - start) / 1_000_000.0);
+                    elapsedFileFixMs(start, initBeforeMs));
         }
 
         CompoundTag rawLevelData = FastNbtBridge.toVanilla(rawLevelDataFast);
@@ -404,11 +405,14 @@ public final class FastFileFixer {
                 chainedLevelVersion = getDataVersion(rawData, -1);
                 chainedLevelData = rawData;
             }
-            chainedLevelData = StandaloneDfu.upgrade(
-                    DataFixTypes.LEVEL,
-                    chainedLevelData,
-                    chainedLevelVersion,
-                    HARDCORE_SPECTATOR_FIX_VERSION);
+            // V4771 redefines LEVEL as LIGHTWEIGHT_LEVEL (DSL.remainder()), with 0 fixers in (4771, 5141].
+            if (!isZeroFixLevelTransition(chainedLevelVersion, HARDCORE_SPECTATOR_FIX_VERSION)) {
+                chainedLevelData = StandaloneDfu.upgrade(
+                        DataFixTypes.LEVEL,
+                        chainedLevelData,
+                        chainedLevelVersion,
+                        HARDCORE_SPECTATOR_FIX_VERSION);
+            }
             chainedLevelVersion = HARDCORE_SPECTATOR_FIX_VERSION;
             applyReenableSpectatorsInHardcoreFix(worldDir, chainedLevelData, HARDCORE_SPECTATOR_FIX_VERSION, deflateLevel);
         }
@@ -435,7 +439,35 @@ public final class FastFileFixer {
                 legacyIndex,
                 dimGenerators,
                 observedVersions,
-                (System.nanoTime() - start) / 1_000_000.0);
+                elapsedFileFixMs(start, initBeforeMs));
+    }
+
+    private static double elapsedFileFixMs(long startNanos, double initBeforeMs) {
+        double wallMs = (System.nanoTime() - startNanos) / 1_000_000.0;
+        double initDuringMs = StandaloneDfu.initMs() - initBeforeMs;
+        // Avoid double-counting lazy DFU initialization triggered inside filefix.
+        return initDuringMs > 0.0 ? Math.max(0.0, wallMs - initDuringMs) : wallMs;
+    }
+
+    private static boolean isZeroFixLevelTransition(int fromVersion, int toVersion) {
+        return fromVersion >= FILE_FIXER_INTRODUCED_VERSION
+                && toVersion <= StandaloneDfu.TARGET_WORLD_VERSION;
+    }
+
+    private static boolean isZeroFixSavedDataGameRulesTransition(int toVersion) {
+        return toVersion <= StandaloneDfu.TARGET_WORLD_VERSION;
+    }
+
+    private static boolean isZeroFixWorldGenSettingsTransition(int fromVersion, int toVersion) {
+        return fromVersion >= FILE_FIXER_INTRODUCED_VERSION
+                && toVersion <= StandaloneDfu.TARGET_WORLD_VERSION;
+    }
+
+    private static void ensureDirectory(Path dir, Set<Path> createdDirs) throws IOException {
+        if (dir != null && !createdDirs.contains(dir)) {
+            Files.createDirectories(dir);
+            createdDirs.add(dir);
+        }
     }
 
     private record LevelSplitResult(CompoundTag levelData, CompoundTag worldGenSettingsAt4772) {
@@ -1087,11 +1119,15 @@ public final class FastFileFixer {
             return;
         }
         CompoundTag grRoot = readCompressedTag(gameRulesPath, Long.MAX_VALUE);
-        CompoundTag grUpgraded = StandaloneDfu.upgrade(
-                DataFixTypes.SAVED_DATA_GAME_RULES,
-                grRoot,
-                getDataVersion(grRoot, -1),
-                fixVersion);
+        int grVer = getDataVersion(grRoot, -1);
+        // SAVED_DATA_GAME_RULES is DSL.remainder() in V1460 with 0 fixers across all versions <= 5141.
+        CompoundTag grUpgraded = isZeroFixSavedDataGameRulesTransition(fixVersion)
+                ? grRoot
+                : StandaloneDfu.upgrade(
+                        DataFixTypes.SAVED_DATA_GAME_RULES,
+                        grRoot,
+                        grVer,
+                        fixVersion);
         CompoundTag grData = grUpgraded.getCompoundOrEmpty("data");
         if (grData.contains("minecraft:spectators_generate_chunks")) {
             grData.putBoolean("minecraft:spectators_generate_chunks", true);
@@ -1120,11 +1156,14 @@ public final class FastFileFixer {
             int targetVersion,
             int deflateLevel,
             long epochMillis) throws IOException {
-        CompoundTag updated = StandaloneDfu.upgrade(
-                DataFixTypes.LEVEL,
-                data,
-                sourceVersion,
-                targetVersion);
+        // V4771 redefines LEVEL as LIGHTWEIGHT_LEVEL (DSL.remainder()), with 0 fixers in (4771, 5141].
+        CompoundTag updated = isZeroFixLevelTransition(sourceVersion, targetVersion)
+                ? data
+                : StandaloneDfu.upgrade(
+                        DataFixTypes.LEVEL,
+                        data,
+                        sourceVersion,
+                        targetVersion);
         updated.putInt("DataVersion", targetVersion);
         updated.putLong("LastPlayed", epochMillis);
         CompoundTag versionTag = new CompoundTag();
@@ -1157,11 +1196,15 @@ public final class FastFileFixer {
             int docVer,
             int targetVersion,
             Map<String, String> outGenerators) {
-        CompoundTag upgraded = StandaloneDfu.upgrade(
-                DataFixTypes.SAVED_DATA_WORLD_GEN_SETTINGS,
-                raw,
-                docVer,
-                targetVersion);
+        // V2832 WORLD_GEN_SETTINGS references only BIOME, BLOCK_NAME, and MULTI_NOISE_BIOME_SOURCE_PARAMETER_LIST;
+        // 0 fixers touch any of those or SAVED_DATA_WORLD_GEN_SETTINGS in (4771, 5141].
+        CompoundTag upgraded = isZeroFixWorldGenSettingsTransition(docVer, targetVersion)
+                ? raw
+                : StandaloneDfu.upgrade(
+                        DataFixTypes.SAVED_DATA_WORLD_GEN_SETTINGS,
+                        raw,
+                        docVer,
+                        targetVersion);
         CompoundTag dims = upgraded.getCompoundOrEmpty("data").getCompoundOrEmpty("dimensions");
         for (String dimId : dims.keySet()) {
             String genType = dims.getCompoundOrEmpty(dimId)
@@ -1202,6 +1245,7 @@ public final class FastFileFixer {
         try (Stream<Path> s = Files.list(dir)) {
             entries = s.sorted(Comparator.comparing(Path::toString)).toList();
         }
+        Set<Path> createdDirs = new HashSet<>();
         for (Path entry : entries) {
             String fileName = entry.getFileName().toString();
             Matcher m = pattern.matcher(fileName);
@@ -1213,10 +1257,7 @@ public final class FastFileFixer {
             if (Files.exists(dst, LinkOption.NOFOLLOW_LINKS)) {
                 throw new FileAlreadyExistsException(entry + " -> " + dst);
             }
-            Path parent = dst.getParent();
-            if (parent != null) {
-                Files.createDirectories(parent);
-            }
+            ensureDirectory(dst.getParent(), createdDirs);
             moveAtomic(entry, dst);
         }
     }

@@ -38,6 +38,7 @@ import net.notenoughminecraft.fastdfu.nbt.FastCompoundTag;
 import net.notenoughminecraft.fastdfu.nbt.FastListTag;
 import net.notenoughminecraft.fastdfu.nbt.FastNbtBridge;
 import net.notenoughminecraft.fastdfu.nbt.FastNbtIo;
+import net.notenoughminecraft.fastdfu.nbt.FastTag;
 import net.notenoughminecraft.fastdfu.nbt.RawDataVersionPatcher;
 
 /**
@@ -46,7 +47,15 @@ import net.notenoughminecraft.fastdfu.nbt.RawDataVersionPatcher;
  */
 public final class ChunkPipeline {
     public static final int POI_DEFAULT_VERSION = 1945;
-    public static final int POI_ZERO_FIX_MIN_VERSION = 3700;
+    // V3097 PoiTypeRemoveFix is the last fixer touching POI_CHUNK; DataFixerUpper.getRule uses
+    // strict '>' against makeKey(3097, 0), so >= 3097 has zero active POI fixers.
+    public static final int POI_ZERO_FIX_MIN_VERSION = 3097;
+    public static final int SPLIT_3839_VERSION = FastPath1_20_6.FROM_VERSION;
+    private static final long MAX_PRINTED_POS_WARNINGS = 10L;
+
+    public static boolean isSplit3839Enabled() {
+        return !"false".equalsIgnoreCase(System.getProperty("fastdfu.split3839", "true"));
+    }
 
     public enum Mode {
         FAST,
@@ -173,21 +182,16 @@ public final class ChunkPipeline {
             int rz,
             long fileSize,
             String generatorId,
-            String legacyGeneratorId) {
+            String legacyGeneratorId,
+            // Read-only FastCompoundTags safely shared across workers: FastNbtOps never mutates inputs.
+            FastCompoundTag fastContextTag,
+            FastCompoundTag fastContextTag1493) {
         CompoundTag contextTag() {
             return category.usesContext ? buildContextTag(dimensionId, generatorId) : null;
         }
 
         CompoundTag contextTag1493() {
             return legacyGeneratorId == null ? null : buildContextTag(dimensionId, legacyGeneratorId);
-        }
-
-        FastCompoundTag fastContextTag() {
-            return category.usesContext ? buildFastContextTag(dimensionId, generatorId) : null;
-        }
-
-        FastCompoundTag fastContextTag1493() {
-            return legacyGeneratorId == null ? null : buildFastContextTag(dimensionId, legacyGeneratorId);
         }
     }
 
@@ -309,7 +313,9 @@ public final class ChunkPipeline {
             allTasks.addAll(tasks);
         }
 
+        boolean split3839 = isSplit3839Enabled();
         AtomicLong posWarnings = new AtomicLong();
+        AtomicLong posWarningsLogged = new AtomicLong();
         Object listenerLock = new Object();
 
         if (threads <= 1 || allTasks.size() <= 1) {
@@ -336,7 +342,8 @@ public final class ChunkPipeline {
                 Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, category);
                 try {
                     for (RegionTask task : tasks) {
-                        processRegion(task, options, writeTimestamp, null, cs.stats, posWarnings, cs.progress, effectiveListener);
+                        processRegion(task, options, split3839, writeTimestamp, null, cs.stats, posWarnings,
+                                posWarningsLogged, cs.progress, effectiveListener);
                         cs.remainingFiles.decrementAndGet();
                     }
                 } finally {
@@ -382,11 +389,20 @@ public final class ChunkPipeline {
             });
             Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, null);
             try {
-                executeUnified(allTasks, catStates, options, writeTimestamp, threads, pool, posWarnings,
-                        effectiveListener, listenerLock);
+                executeUnified(allTasks, catStates, options, split3839, writeTimestamp, threads, pool, posWarnings,
+                        posWarningsLogged, effectiveListener, listenerLock);
             } finally {
                 stopTicker(ticker);
                 pool.shutdownNow();
+            }
+        }
+
+        long totalPosWarnings = posWarnings.get();
+        if (totalPosWarnings > MAX_PRINTED_POS_WARNINGS) {
+            synchronized (listenerLock) {
+                effectiveListener.onWarning("WARNING: Suppressed "
+                        + (totalPosWarnings - MAX_PRINTED_POS_WARNINGS)
+                        + " additional chunk position mismatch warnings (total=" + totalPosWarnings + ").");
             }
         }
 
@@ -395,7 +411,7 @@ public final class ChunkPipeline {
                 catStates[Category.ENTITIES.ordinal()].freeze(),
                 catStates[Category.POI.ordinal()].freeze(),
                 catStates[Category.REGION.ordinal()].freeze(),
-                posWarnings.get(),
+                totalPosWarnings,
                 (System.nanoTime() - totalStart) / 1_000_000.0);
     }
 
@@ -459,15 +475,17 @@ public final class ChunkPipeline {
         final RegionTask task;
         final CategoryState cs;
         List<McaFile.ChunkSlot> slots;
+        final Set<Long> previousExternalKeys;
         final int count;
         ChunkOutcome[] outcomes;
         final AtomicInteger nextChunk = new AtomicInteger();
         final AtomicInteger remainingChunks;
 
-        ActiveRegion(RegionTask task, CategoryState cs, List<McaFile.ChunkSlot> slots) {
+        ActiveRegion(RegionTask task, CategoryState cs, List<McaFile.ChunkSlot> slots, Set<Long> previousExternalKeys) {
             this.task = task;
             this.cs = cs;
             this.slots = slots;
+            this.previousExternalKeys = previousExternalKeys;
             this.count = slots.size();
             this.outcomes = new ChunkOutcome[count];
             this.remainingChunks = new AtomicInteger(count);
@@ -557,6 +575,8 @@ public final class ChunkPipeline {
             if (category == Category.REGION && options.legacyStructures() != null && !options.legacyStructures().isEmpty()) {
                 legacyGenId = options.legacyStructures().legacyGenerator(dim.id());
             }
+            FastCompoundTag fastCtx = category.usesContext ? buildFastContextTag(dim.id(), genId) : null;
+            FastCompoundTag fastCtx1493 = legacyGenId != null ? buildFastContextTag(dim.id(), legacyGenId) : null;
             try (Stream<Path> files = Files.list(folder)) {
                 for (Path file : files.toList()) {
                     if (!Files.isRegularFile(file)) {
@@ -568,7 +588,8 @@ public final class ChunkPipeline {
                     }
                     long size = Files.size(file);
                     tasks.add(new RegionTask(
-                            dim.id(), dim.dir(), category, file, coords.rx(), coords.rz(), size, genId, legacyGenId));
+                            dim.id(), dim.dir(), category, file, coords.rx(), coords.rz(), size, genId, legacyGenId,
+                            fastCtx, fastCtx1493));
                 }
             }
         }
@@ -579,10 +600,12 @@ public final class ChunkPipeline {
             List<RegionTask> allTasks,
             CategoryState[] catStates,
             Options options,
+            boolean split3839,
             int writeTimestamp,
             int threads,
             ExecutorService pool,
             AtomicLong posWarnings,
+            AtomicLong posWarningsLogged,
             ProgressListener listener,
             Object listenerLock) throws IOException {
         int totalTasks = allTasks.size();
@@ -615,10 +638,10 @@ public final class ChunkPipeline {
                                 continue;
                             }
                             cs.stats.chunksTotal.addAndGet(slots.size());
-                            ActiveRegion ar = new ActiveRegion(task, cs, slots);
+                            ActiveRegion ar = new ActiveRegion(task, cs, slots, mca.previousExternalKeys());
                             activeRegions.add(ar);
-                            drainActiveRegion(ar, activeRegions, options, writeTimestamp, posWarnings,
-                                    remainingTotal, firstError, listener, listenerLock);
+                            drainActiveRegion(ar, activeRegions, options, split3839, writeTimestamp, posWarnings,
+                                    posWarningsLogged, remainingTotal, firstError, listener, listenerLock);
                             continue;
                         }
                         if (remainingTotal.get() <= 0) {
@@ -631,8 +654,8 @@ public final class ChunkPipeline {
                             }
                             if (ar.nextChunk.get() < ar.count) {
                                 didWork = true;
-                                drainActiveRegion(ar, activeRegions, options, writeTimestamp, posWarnings,
-                                        remainingTotal, firstError, listener, listenerLock);
+                                drainActiveRegion(ar, activeRegions, options, split3839, writeTimestamp, posWarnings,
+                                        posWarningsLogged, remainingTotal, firstError, listener, listenerLock);
                                 break;
                             }
                         }
@@ -670,8 +693,10 @@ public final class ChunkPipeline {
             ActiveRegion ar,
             ConcurrentLinkedQueue<ActiveRegion> activeRegions,
             Options options,
+            boolean split3839,
             int writeTimestamp,
             AtomicLong posWarnings,
+            AtomicLong posWarningsLogged,
             AtomicInteger remainingTotal,
             AtomicReference<Throwable> firstError,
             ProgressListener listener,
@@ -681,12 +706,14 @@ public final class ChunkPipeline {
             if (i >= ar.count) {
                 return;
             }
-            ar.outcomes[i] = processChunk(ar.task, ar.slots.get(i), options, writeTimestamp, listener);
+            ar.outcomes[i] = processChunk(
+                    ar.task, ar.slots.get(i), options, split3839, writeTimestamp, posWarningsLogged, listener);
             ar.cs.progress.doneChunks.increment();
             if (ar.remainingChunks.decrementAndGet() == 0) {
                 activeRegions.remove(ar);
                 try {
-                    finalizeRegion(ar.task, ar.slots, ar.outcomes, options, ar.cs.stats, posWarnings);
+                    finalizeRegion(ar.task, ar.slots, ar.previousExternalKeys, ar.outcomes, options, ar.cs.stats,
+                            posWarnings);
                 } finally {
                     ar.outcomes = null;
                     ar.slots = null;
@@ -700,10 +727,12 @@ public final class ChunkPipeline {
     private static void processRegion(
             RegionTask task,
             Options options,
+            boolean split3839,
             int writeTimestamp,
             ExecutorService unusedChunkPool,
             MutableStats stats,
             AtomicLong posWarnings,
+            AtomicLong posWarningsLogged,
             CategoryProgress progress,
             ProgressListener listener) throws IOException {
         try {
@@ -720,11 +749,12 @@ public final class ChunkPipeline {
 
             ChunkOutcome[] outcomes = new ChunkOutcome[count];
             for (int i = 0; i < count; i++) {
-                outcomes[i] = processChunk(task, slots.get(i), options, writeTimestamp, listener);
+                outcomes[i] = processChunk(
+                        task, slots.get(i), options, split3839, writeTimestamp, posWarningsLogged, listener);
             }
             progress.doneChunks.add(count);
 
-            finalizeRegion(task, slots, outcomes, options, stats, posWarnings);
+            finalizeRegion(task, slots, mca.previousExternalKeys(), outcomes, options, stats, posWarnings);
         } finally {
             progress.completedFileBytes.add(task.fileSize());
             progress.doneFiles.incrementAndGet();
@@ -734,6 +764,7 @@ public final class ChunkPipeline {
     private static void finalizeRegion(
             RegionTask task,
             List<McaFile.ChunkSlot> slots,
+            Set<Long> previousExternalKeys,
             ChunkOutcome[] outcomes,
             Options options,
             MutableStats stats,
@@ -794,9 +825,9 @@ public final class ChunkPipeline {
         }
 
         if (anyModified || options.recreateRegionFiles()) {
-            McaFile.writeAll(task.mcaPath(), task.rx(), task.rz(), encodedList, staleMccKeys);
+            long written = McaFile.writeAll(
+                    task.mcaPath(), task.rx(), task.rz(), encodedList, staleMccKeys, previousExternalKeys);
             stats.regionFilesWritten.incrementAndGet();
-            long written = Files.size(task.mcaPath());
             for (McaFile.EncodedChunk ec : encodedList) {
                 if (ec.isExternal()) {
                     written += ec.payloadLength();
@@ -810,7 +841,9 @@ public final class ChunkPipeline {
             RegionTask task,
             McaFile.ChunkSlot slot,
             Options options,
+            boolean split3839,
             int writeTimestamp,
+            AtomicLong posWarningsLogged,
             ProgressListener listener) throws IOException {
         Category category = task.category();
         int targetVersion = options.targetVersion();
@@ -877,9 +910,24 @@ public final class ChunkPipeline {
         int rawVersionFast = fastTag.getInt("DataVersion", -1);
         int effectiveInputVer = fastTag.getInt("DataVersion", category.defaultVersion);
         boolean posWarning = false;
-        boolean legacyMerged = false;
-        boolean modified = false;
         boolean fastPathBailout = false;
+
+        // Tier-3 zero-fix ENTITY_CHUNK bypass: V99 and V1460 define identical
+        // optionalFields("Entities", list(ENTITY_TREE)) schemas and zero direct ENTITY_CHUNK
+        // fixers exist in Minecraft history.
+        if (options.mode() == Mode.FAST
+                && category == Category.ENTITIES
+                && effectiveInputVer >= StandaloneDfu.FAST_NBTOPS_MIN_VERSION
+                && effectiveInputVer < targetVersion
+                && isEmptyEntityChunk(fastTag)) {
+            if (fastTag.get("Entities") instanceof FastListTag entities) {
+                entities.setEmptyElementType(FastTag.TAG_END);
+            }
+            fastTag.putInt("DataVersion", targetVersion);
+            McaFile.EncodedChunk enc = encodeChunk(
+                    slot, writeTimestamp, outVersionId, fastTag, options.deflateLevel());
+            return new ChunkOutcome(enc, true, false, true, false, false, false);
+        }
 
         // Tier-3A zero-DFU single-pass fast paths for 1.21.11 (4671) and 1.20.6 (3839) -> 26.4.1 (5141)!
         if (options.mode() == Mode.FAST
@@ -888,7 +936,7 @@ public final class ChunkPipeline {
             if (category == Category.REGION && FastPath1_21_11.canHandleChunk(effectiveInputVer)) {
                 fastTag = FastPath1_21_11.upgradeChunk(
                         fastTag, effectiveInputVer, task.dimensionId(), options.eraseCache());
-                posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, listener);
+                posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, posWarningsLogged, listener);
                 McaFile.EncodedChunk enc = encodeChunk(
                         slot, writeTimestamp, outVersionId, fastTag, options.deflateLevel());
                 return new ChunkOutcome(enc, true, false, true, false, false, posWarning);
@@ -903,7 +951,7 @@ public final class ChunkPipeline {
                 FastCompoundTag upgraded = FastPath1_20_6.tryUpgradeChunkTo5141(
                         fastTag, effectiveInputVer, task.dimensionId(), options.eraseCache());
                 if (upgraded != null) {
-                    posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), upgraded, listener);
+                    posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), upgraded, posWarningsLogged, listener);
                     McaFile.EncodedChunk enc = encodeChunk(
                             slot, writeTimestamp, outVersionId, upgraded, options.deflateLevel());
                     return new ChunkOutcome(enc, true, false, true, false, false, posWarning);
@@ -947,30 +995,155 @@ public final class ChunkPipeline {
 
         if (useFastOps || (rawVersionFast >= targetVersion && legacy == null)) {
             return upgradeWithFastOps(
-                    task, slot, options, writeTimestamp, outVersionId,
-                    fastTag, rawVersionFast, legacy, fastPathBailout, listener);
+                    task, slot, options, split3839, writeTimestamp, outVersionId,
+                    fastTag, rawVersionFast, legacy, fastPathBailout, posWarningsLogged, listener);
         }
         return upgradeWithVanillaDfu(
                 task, slot, options, writeTimestamp, outVersionId,
-                fastTag, legacy, fastPathBailout, listener);
+                fastTag, legacy, fastPathBailout, posWarningsLogged, listener);
+    }
+
+    private static boolean isEmptyEntityChunk(FastCompoundTag tag) {
+        FastTag entities = tag.get("Entities");
+        return entities == null || (entities instanceof FastListTag list && list.isEmpty());
+    }
+
+    /**
+     * In single-shot DFU ({@code from -> 5141}), V4301 {@code EquipmentFormatFix} removes
+     * {@code ArmorItems}, {@code HandItems}, {@code body_armor_item}, and {@code saddle} from
+     * {@code ENTITY_EQUIPMENT} so the raw input-version ({@code Count}) tags survive in the entity
+     * remainder. Splitting at {@code 3839} overwrites those fields with V3833 componentized items
+     * ({@code count}) before V4301 runs. Bypass split-3839 for any chunk carrying non-empty legacy
+     * equipment (including pre-3808 {@code ArmorItem}/{@code DecorItem} and pre-4300
+     * {@code SaddleItem}) so output stays 100% identical to vanilla {@code 26.4.1}.
+     */
+    private static boolean hasLegacyEquipment(FastCompoundTag tag, Category category, int preFixVer) {
+        if (category == Category.ENTITIES) {
+            return entityListHasLegacyEquipment(tag.getList("Entities"));
+        }
+        if (category != Category.REGION) {
+            return false;
+        }
+        if (preFixVer < 2844) {
+            FastCompoundTag level = tag.getCompound("Level");
+            if (level == null) {
+                return false;
+            }
+            return entityListHasLegacyEquipment(level.getList("Entities"))
+                    || blockEntityListHasLegacyEquipment(level.getList("TileEntities"));
+        }
+        return entityListHasLegacyEquipment(tag.getList("entities"))
+                || blockEntityListHasLegacyEquipment(tag.getList("block_entities"));
+    }
+
+    private static boolean entityListHasLegacyEquipment(FastListTag entities) {
+        if (entities == null || entities.isEmpty()) {
+            return false;
+        }
+        for (int i = 0, n = entities.size(); i < n; i++) {
+            if (entities.get(i) instanceof FastCompoundTag entity && entityHasLegacyEquipment(entity)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean blockEntityListHasLegacyEquipment(FastListTag blockEntities) {
+        if (blockEntities == null || blockEntities.isEmpty()) {
+            return false;
+        }
+        for (int i = 0, n = blockEntities.size(); i < n; i++) {
+            if (!(blockEntities.get(i) instanceof FastCompoundTag be)) {
+                continue;
+            }
+            FastListTag bees = be.getList("bees");
+            if (bees == null) {
+                bees = be.getList("Bees");
+            }
+            if (bees != null && !bees.isEmpty()) {
+                for (int j = 0, m = bees.size(); j < m; j++) {
+                    if (bees.get(j) instanceof FastCompoundTag bee) {
+                        FastCompoundTag ed = bee.getCompound("entity_data");
+                        if (ed == null) {
+                            ed = bee.getCompound("EntityData");
+                        }
+                        if (ed != null && entityHasLegacyEquipment(ed)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            FastCompoundTag spawnData = be.getCompound("SpawnData");
+            if (spawnData != null) {
+                FastCompoundTag spawnEntity = spawnData.getCompound("entity");
+                if (entityHasLegacyEquipment(spawnEntity != null ? spawnEntity : spawnData)) {
+                    return true;
+                }
+            }
+            FastListTag potentials = be.getList("SpawnPotentials");
+            if (potentials != null && !potentials.isEmpty()) {
+                for (int j = 0, m = potentials.size(); j < m; j++) {
+                    if (potentials.get(j) instanceof FastCompoundTag pot) {
+                        FastCompoundTag data = pot.getCompound("data");
+                        FastCompoundTag ent = data != null ? data.getCompound("entity") : pot.getCompound("Entity");
+                        if (ent != null && entityHasLegacyEquipment(ent)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean entityHasLegacyEquipment(FastCompoundTag entity) {
+        if (hasNonEmptyItemInList(entity.getList("HandItems"))
+                || hasNonEmptyItemInList(entity.getList("ArmorItems"))
+                || isNonEmptyTag(entity.get("body_armor_item"))
+                || isNonEmptyTag(entity.get("saddle"))
+                || isNonEmptyTag(entity.get("ArmorItem"))
+                || isNonEmptyTag(entity.get("DecorItem"))
+                || isNonEmptyTag(entity.get("SaddleItem"))) {
+            return true;
+        }
+        return entityListHasLegacyEquipment(entity.getList("Passengers"));
+    }
+
+    private static boolean hasNonEmptyItemInList(FastListTag list) {
+        if (list == null || list.isEmpty()) {
+            return false;
+        }
+        for (int i = 0, n = list.size(); i < n; i++) {
+            if (isNonEmptyTag(list.get(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isNonEmptyTag(FastTag tag) {
+        return tag != null && !(tag instanceof FastCompoundTag c && c.isEmpty());
     }
 
     private static ChunkOutcome upgradeWithFastOps(
             RegionTask task,
             McaFile.ChunkSlot slot,
             Options options,
+            boolean split3839,
             int writeTimestamp,
             int outVersionId,
             FastCompoundTag fastTag,
             int rawVersionFast,
             FastFileFixer.LegacyStructureData legacy,
             boolean fastPathBailout,
+            AtomicLong posWarningsLogged,
             ProgressListener listener) throws IOException {
         Category category = task.category();
         int targetVersion = options.targetVersion();
         boolean modified = false;
         boolean legacyMerged = false;
         boolean posWarning = false;
+        boolean fastPath = false;
 
         if (legacy != null) {
             fastTag = upgradeChunkTagFast(
@@ -985,18 +1158,77 @@ public final class ChunkPipeline {
         }
 
         int preFixVer = fastTag.getInt("DataVersion", category.defaultVersion);
+        boolean canSplit3839 = split3839
+                && options.mode() == Mode.FAST
+                && targetVersion == FastPath1_20_6.TO_VERSION
+                && preFixVer < FastPath1_20_6.FROM_VERSION
+                && (category == Category.REGION || category == Category.ENTITIES);
+        boolean doSplit3839 = canSplit3839;
+        if (canSplit3839 && hasLegacyEquipment(fastTag, category, preFixVer)) {
+            doSplit3839 = false;
+            fastPathBailout = true;
+        }
+
         if (category == Category.REGION) {
-            if (preFixVer < targetVersion) {
+            if (doSplit3839) {
                 fastTag = upgradeChunkTagFast(
                         fastTag,
                         category.dataFixType(),
                         category.defaultVersion,
                         task.fastContextTag(),
-                        targetVersion);
+                        FastPath1_20_6.FROM_VERSION);
+                FastCompoundTag upgraded = FastPath1_20_6.tryUpgradeChunkTo5141(
+                        fastTag, FastPath1_20_6.FROM_VERSION, task.dimensionId(), options.eraseCache());
+                if (upgraded != null) {
+                    fastTag = upgraded;
+                    fastPath = true;
+                } else {
+                    fastPathBailout = true;
+                    fastTag = upgradeChunkTagFast(
+                            fastTag,
+                            category.dataFixType(),
+                            category.defaultVersion,
+                            task.fastContextTag(),
+                            targetVersion);
+                    if (options.eraseCache()) {
+                        modified |= eraseCacheFast(fastTag);
+                    }
+                }
+            } else {
+                if (preFixVer < targetVersion) {
+                    fastTag = upgradeChunkTagFast(
+                            fastTag,
+                            category.dataFixType(),
+                            category.defaultVersion,
+                            task.fastContextTag(),
+                            targetVersion);
+                }
+                if (options.eraseCache()) {
+                    modified |= eraseCacheFast(fastTag);
+                }
             }
-            posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, listener);
-            if (options.eraseCache()) {
-                modified |= eraseCacheFast(fastTag);
+            posWarning = verifyChunkPosFast(slot.chunkX(), slot.chunkZ(), fastTag, posWarningsLogged, listener);
+        } else if (doSplit3839) {
+            // ENTITIES only; POI_CHUNK bypasses split-3839 (POI_ZERO_FIX_MIN_VERSION=3097 or direct DFU).
+            fastTag = upgradeChunkTagFast(
+                    fastTag,
+                    category.dataFixType(),
+                    category.defaultVersion,
+                    null,
+                    FastPath1_20_6.FROM_VERSION);
+            FastCompoundTag upgraded = FastPath1_20_6.tryUpgradeEntityChunkTo5141(
+                    fastTag, FastPath1_20_6.FROM_VERSION);
+            if (upgraded != null) {
+                fastTag = upgraded;
+                fastPath = true;
+            } else {
+                fastPathBailout = true;
+                fastTag = upgradeChunkTagFast(
+                        fastTag,
+                        category.dataFixType(),
+                        category.defaultVersion,
+                        null,
+                        targetVersion);
             }
         } else if (preFixVer < targetVersion) {
             fastTag = upgradeChunkTagFast(
@@ -1014,7 +1246,7 @@ public final class ChunkPipeline {
 
         McaFile.EncodedChunk enc = encodeChunk(
                 slot, writeTimestamp, outVersionId, fastTag, options.deflateLevel());
-        return new ChunkOutcome(enc, true, false, false, fastPathBailout, legacyMerged, posWarning);
+        return new ChunkOutcome(enc, true, false, fastPath, fastPathBailout, legacyMerged, posWarning);
     }
 
     private static ChunkOutcome upgradeWithVanillaDfu(
@@ -1026,6 +1258,7 @@ public final class ChunkPipeline {
             FastCompoundTag fastTag,
             FastFileFixer.LegacyStructureData legacy,
             boolean fastPathBailout,
+            AtomicLong posWarningsLogged,
             ProgressListener listener) throws IOException {
         Category category = task.category();
         int targetVersion = options.targetVersion();
@@ -1054,7 +1287,7 @@ public final class ChunkPipeline {
             if (preFixVer < targetVersion) {
                 tag = upgradeChunkTag(tag, category.dataFixType(), category.defaultVersion, task.contextTag(), targetVersion);
             }
-            posWarning = verifyChunkPos(slot.chunkX(), slot.chunkZ(), tag, listener);
+            posWarning = verifyChunkPos(slot.chunkX(), slot.chunkZ(), tag, posWarningsLogged, listener);
             if (options.eraseCache()) {
                 modified |= eraseCache(tag);
             }
@@ -1128,12 +1361,16 @@ public final class ChunkPipeline {
         return result;
     }
 
-    private static boolean verifyChunkPosFast(int chunkX, int chunkZ, FastCompoundTag tag, ProgressListener listener) {
+    private static boolean verifyChunkPosFast(
+            int chunkX, int chunkZ, FastCompoundTag tag, AtomicLong posWarningsLogged, ProgressListener listener) {
         int xPos = tag.getInt("xPos", 0);
         int zPos = tag.getInt("zPos", 0);
         if (xPos != chunkX || zPos != chunkZ) {
-            listener.onWarning("WARNING: Chunk position mismatch at (" + chunkX + ", " + chunkZ
-                    + "), tag has xPos=" + xPos + ", zPos=" + zPos);
+            if (posWarningsLogged.get() < MAX_PRINTED_POS_WARNINGS
+                    && posWarningsLogged.incrementAndGet() <= MAX_PRINTED_POS_WARNINGS) {
+                listener.onWarning("WARNING: Chunk position mismatch at (" + chunkX + ", " + chunkZ
+                        + "), tag has xPos=" + xPos + ", zPos=" + zPos);
+            }
             return true;
         }
         return false;
@@ -1179,12 +1416,16 @@ public final class ChunkPipeline {
         return result;
     }
 
-    private static boolean verifyChunkPos(int chunkX, int chunkZ, CompoundTag tag, ProgressListener listener) {
+    private static boolean verifyChunkPos(
+            int chunkX, int chunkZ, CompoundTag tag, AtomicLong posWarningsLogged, ProgressListener listener) {
         int xPos = tag.getIntOr("xPos", 0);
         int zPos = tag.getIntOr("zPos", 0);
         if (xPos != chunkX || zPos != chunkZ) {
-            listener.onWarning("WARNING: Chunk position mismatch at (" + chunkX + ", " + chunkZ
-                    + "), tag has xPos=" + xPos + ", zPos=" + zPos);
+            if (posWarningsLogged.get() < MAX_PRINTED_POS_WARNINGS
+                    && posWarningsLogged.incrementAndGet() <= MAX_PRINTED_POS_WARNINGS) {
+                listener.onWarning("WARNING: Chunk position mismatch at (" + chunkX + ", " + chunkZ
+                        + "), tag has xPos=" + xPos + ", zPos=" + zPos);
+            }
             return true;
         }
         return false;

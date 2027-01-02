@@ -27,22 +27,32 @@ public final class McaFile {
     private static final int CHUNKS_PER_SIDE = 32;
     private static final int CHUNKS_PER_REGION = CHUNKS_PER_SIDE * CHUNKS_PER_SIDE;
     private static final int MAX_SECTOR_NUMBER = 0x00FF_FFFF;
-    private static final int IN_MEMORY_WRITE_LIMIT_BYTES = 64 * 1024 * 1024;
+    private static final int WRITE_BUFFER_BYTES = 256 * 1024;
     private static final int EXTERNAL_FLAG = 0x80;
 
     private static final Pattern REGION_FILE_PATTERN = Pattern.compile("^r\\.(-?[0-9]+)\\.(-?[0-9]+)\\.mca$");
     private static final byte[] ZERO_SECTOR = new byte[SECTOR_BYTES];
+    // 256 KiB stays below G1's minimum 512 KiB humongous object threshold (1 MiB regions).
+    private static final ThreadLocal<byte[]> WRITE_BUFFER =
+            ThreadLocal.withInitial(() -> new byte[WRITE_BUFFER_BYTES]);
 
     private final int rx;
     private final int rz;
     private final List<ChunkSlot> presentChunks;
     private final int[] rawTimestamps;
+    private final Set<Long> previousExternalKeys;
 
-    private McaFile(int rx, int rz, List<ChunkSlot> presentChunks, int[] rawTimestamps) {
+    private McaFile(
+            int rx,
+            int rz,
+            List<ChunkSlot> presentChunks,
+            int[] rawTimestamps,
+            Set<Long> previousExternalKeys) {
         this.rx = rx;
         this.rz = rz;
         this.presentChunks = presentChunks;
         this.rawTimestamps = rawTimestamps;
+        this.previousExternalKeys = previousExternalKeys;
     }
 
     public record RegionCoords(int rx, int rz) {
@@ -113,6 +123,15 @@ public final class McaFile {
     }
 
     /**
+     * Returns an unmodifiable (never-{@code null}) set of packed chunk keys that had 1-sector
+     * external stubs in the region header read from disk. Pass this to the 6-argument
+     * {@link #writeAll(Path, int, int, List, Set, Set)} overload to avoid re-reading the file.
+     */
+    public Set<Long> previousExternalKeys() {
+        return previousExternalKeys;
+    }
+
+    /**
      * Parses a region filename matching {@code ^r\.(-?[0-9]+)\.(-?[0-9]+)\.mca$}.
      *
      * @return parsed coordinates, or {@code null} if the name does not match or coordinates overflow {@code int}
@@ -159,6 +178,7 @@ public final class McaFile {
             }
             Path dir = mcaPath.toAbsolutePath().getParent();
             List<ChunkSlot> present = new ArrayList<>();
+            Set<Long> prevExternalKeys = null;
             int baseChunkX = rx * CHUNKS_PER_SIDE;
             int baseChunkZ = rz * CHUNKS_PER_SIDE;
 
@@ -185,6 +205,12 @@ public final class McaFile {
                     int chunkZ = baseChunkZ + localZ;
 
                     if ((versionByte & EXTERNAL_FLAG) != 0) {
+                        if (numSectors == 1) {
+                            if (prevExternalKeys == null) {
+                                prevExternalKeys = new HashSet<>();
+                            }
+                            prevExternalKeys.add(packChunkKey(chunkX, chunkZ));
+                        }
                         int versionId = versionByte & 0x7F;
                         if (!RegionCodec.isValidVersion(versionId) || dir == null) {
                             continue;
@@ -217,7 +243,10 @@ public final class McaFile {
                     }
                 }
             }
-            return new McaFile(rx, rz, Collections.unmodifiableList(present), timestamps);
+            Set<Long> immutablePrevExt = prevExternalKeys == null
+                    ? Set.of()
+                    : Collections.unmodifiableSet(prevExternalKeys);
+            return new McaFile(rx, rz, Collections.unmodifiableList(present), timestamps, immutablePrevExt);
         }
 
         // Truncated header (< 8192 bytes): no sector >= 2 can satisfy sector * 4096 <= fileSize.
@@ -227,7 +256,7 @@ public final class McaFile {
                 timestamps[i] = readIntBE(raw, tsOffset);
             }
         }
-        return new McaFile(rx, rz, List.of(), timestamps);
+        return new McaFile(rx, rz, List.of(), timestamps, Set.of());
     }
 
     /**
@@ -245,9 +274,27 @@ public final class McaFile {
             int rz,
             List<EncodedChunk> chunks,
             Set<Long> extraDeleteMccChunkKeys) throws IOException {
+        writeAll(mcaPath, rx, rz, chunks, extraDeleteMccChunkKeys, null);
+    }
+
+    /**
+     * Same as {@link #writeAll(Path, int, int, List, Set)}, accepting {@code previousExternalKeys}
+     * from {@link McaFile#previousExternalKeys()} to skip re-opening and scanning the existing
+     * {@code .mca} file (pass {@code null} when unknown to retain the disk scan fallback).
+     *
+     * @return number of bytes written to the {@code .mca} file itself (excluding external {@code .mcc} files),
+     *         or {@code 0} when {@code chunks} is empty
+     */
+    public static long writeAll(
+            Path mcaPath,
+            int rx,
+            int rz,
+            List<EncodedChunk> chunks,
+            Set<Long> extraDeleteMccChunkKeys,
+            Set<Long> previousExternalKeys) throws IOException {
         Objects.requireNonNull(mcaPath, "mcaPath");
         if (chunks == null || chunks.isEmpty()) {
-            return;
+            return 0L;
         }
 
         Path absPath = mcaPath.toAbsolutePath();
@@ -285,9 +332,14 @@ public final class McaFile {
             }
         }
 
-        // Collect previously external chunk keys from the existing .mca (if present) so stale .mcc
-        // files are cleaned up even when extraDeleteMccChunkKeys is empty/null.
-        Set<Long> staleMccKeys = collectPreviousExternalKeys(absPath, baseChunkX, baseChunkZ);
+        // Reuse previous external keys from McaFile.read when provided; otherwise scan the existing .mca.
+        Set<Long> prevExt = previousExternalKeys != null
+                ? previousExternalKeys
+                : collectPreviousExternalKeys(absPath, baseChunkX, baseChunkZ);
+        Set<Long> staleMccKeys = null;
+        if (prevExt != null && !prevExt.isEmpty()) {
+            staleMccKeys = new HashSet<>(prevExt);
+        }
         if (extraDeleteMccChunkKeys != null && !extraDeleteMccChunkKeys.isEmpty()) {
             if (staleMccKeys == null) {
                 staleMccKeys = new HashSet<>(extraDeleteMccChunkKeys);
@@ -337,31 +389,7 @@ public final class McaFile {
         Path tmpMca = AtomicFiles.siblingTempPath(absPath);
         boolean moved = false;
         try {
-            if (totalBytesLong <= IN_MEMORY_WRITE_LIMIT_BYTES) {
-                byte[] out = new byte[(int) totalBytesLong];
-                for (int idx = 0; idx < CHUNKS_PER_REGION; idx++) {
-                    writeIntBE(out, idx * 4, offsets[idx]);
-                    writeIntBE(out, SECTOR_BYTES + idx * 4, timestamps[idx]);
-                }
-                for (int idx = 0; idx < CHUNKS_PER_REGION; idx++) {
-                    EncodedChunk c = byIndex[idx];
-                    if (c == null) {
-                        continue;
-                    }
-                    int pos = (offsets[idx] >>> 8) * SECTOR_BYTES;
-                    if (c.isExternal()) {
-                        writeIntBE(out, pos, 1);
-                        out[pos + 4] = (byte) (c.versionId() | EXTERNAL_FLAG);
-                    } else {
-                        writeIntBE(out, pos, c.payloadLength() + 1);
-                        out[pos + 4] = (byte) c.versionId();
-                        System.arraycopy(c.payload(), c.payloadOffset(), out, pos + 5, c.payloadLength());
-                    }
-                }
-                writeFullyToFile(tmpMca, out, 0, out.length);
-            } else {
-                writeStreaming(tmpMca, offsets, timestamps, byIndex);
-            }
+            writeChunked(tmpMca, offsets, timestamps, byIndex);
             AtomicFiles.move(tmpMca, absPath, true);
             moved = true;
         } finally {
@@ -381,6 +409,7 @@ public final class McaFile {
                 Files.deleteIfExists(externalChunkPath(parent, cx, cz));
             }
         }
+        return totalBytesLong;
     }
 
     private static Set<Long> collectPreviousExternalKeys(Path mcaPath, int baseChunkX, int baseChunkZ)
@@ -426,19 +455,20 @@ public final class McaFile {
         return keys;
     }
 
-    private static void writeStreaming(Path tmpMca, int[] offsets, int[] timestamps, EncodedChunk[] byIndex)
+    private static void writeChunked(Path tmpMca, int[] offsets, int[] timestamps, EncodedChunk[] byIndex)
             throws IOException {
-        byte[] header = new byte[HEADER_BYTES];
+        byte[] buf = WRITE_BUFFER.get();
+        int pos = 0;
         for (int idx = 0; idx < CHUNKS_PER_REGION; idx++) {
-            writeIntBE(header, idx * 4, offsets[idx]);
-            writeIntBE(header, SECTOR_BYTES + idx * 4, timestamps[idx]);
+            writeIntBE(buf, idx * 4, offsets[idx]);
+            writeIntBE(buf, SECTOR_BYTES + idx * 4, timestamps[idx]);
         }
-        byte[] entryHeader = new byte[5];
+        pos = HEADER_BYTES;
+
         try (FileChannel ch = FileChannel.open(
                 tmpMca,
                 StandardOpenOption.CREATE_NEW,
                 StandardOpenOption.WRITE)) {
-            writeAll(ch, ByteBuffer.wrap(header));
             for (int idx = 0; idx < CHUNKS_PER_REGION; idx++) {
                 EncodedChunk c = byIndex[idx];
                 if (c == null) {
@@ -446,41 +476,61 @@ public final class McaFile {
                 }
                 int numSectors = offsets[idx] & 0xFF;
                 int sectorBytes = numSectors * SECTOR_BYTES;
+                if (buf.length - pos < 5) {
+                    writeAll(ch, ByteBuffer.wrap(buf, 0, pos));
+                    pos = 0;
+                }
                 if (c.isExternal()) {
-                    writeIntBE(entryHeader, 0, 1);
-                    entryHeader[4] = (byte) (c.versionId() | EXTERNAL_FLAG);
-                    writeAll(ch, ByteBuffer.wrap(entryHeader));
-                    writeAll(ch, ByteBuffer.wrap(ZERO_SECTOR, 0, SECTOR_BYTES - 5));
+                    writeIntBE(buf, pos, 1);
+                    buf[pos + 4] = (byte) (c.versionId() | EXTERNAL_FLAG);
+                    pos += 5;
+                    pos = writeBytes(ch, buf, pos, ZERO_SECTOR, 0, SECTOR_BYTES - 5);
                 } else {
                     int entryBytes = 5 + c.payloadLength();
-                    writeIntBE(entryHeader, 0, c.payloadLength() + 1);
-                    entryHeader[4] = (byte) c.versionId();
-                    writeAll(ch, ByteBuffer.wrap(entryHeader));
+                    writeIntBE(buf, pos, c.payloadLength() + 1);
+                    buf[pos + 4] = (byte) c.versionId();
+                    pos += 5;
                     if (c.payloadLength() > 0) {
-                        writeAll(ch, ByteBuffer.wrap(c.payload(), c.payloadOffset(), c.payloadLength()));
+                        pos = writeBytes(ch, buf, pos, c.payload(), c.payloadOffset(), c.payloadLength());
                     }
                     int pad = sectorBytes - entryBytes;
                     if (pad > 0) {
-                        writeAll(ch, ByteBuffer.wrap(ZERO_SECTOR, 0, pad));
+                        pos = writeBytes(ch, buf, pos, ZERO_SECTOR, 0, pad);
                     }
                 }
             }
+            if (pos > 0) {
+                writeAll(ch, ByteBuffer.wrap(buf, 0, pos));
+            }
         }
+    }
+
+    private static int writeBytes(FileChannel ch, byte[] buf, int pos, byte[] src, int off, int len)
+            throws IOException {
+        int remaining = len;
+        int srcPos = off;
+        while (remaining > 0) {
+            int space = buf.length - pos;
+            if (space == 0) {
+                writeAll(ch, ByteBuffer.wrap(buf, 0, pos));
+                pos = 0;
+                space = buf.length;
+            }
+            if (pos == 0 && remaining >= buf.length) {
+                writeAll(ch, ByteBuffer.wrap(src, srcPos, remaining));
+                return 0;
+            }
+            int copy = Math.min(remaining, space);
+            System.arraycopy(src, srcPos, buf, pos, copy);
+            pos += copy;
+            srcPos += copy;
+            remaining -= copy;
+        }
+        return pos;
     }
 
     private static void writeAtomic(Path target, byte[] data, int offset, int length) throws IOException {
         AtomicFiles.writeAtomic(target, data, offset, length);
-    }
-
-    private static void writeFullyToFile(Path path, byte[] data, int offset, int length) throws IOException {
-        try (FileChannel ch = FileChannel.open(
-                path,
-                StandardOpenOption.CREATE_NEW,
-                StandardOpenOption.WRITE)) {
-            if (length > 0) {
-                writeAll(ch, ByteBuffer.wrap(data, offset, length));
-            }
-        }
     }
 
     private static Path externalChunkPath(Path dir, int chunkX, int chunkZ) {

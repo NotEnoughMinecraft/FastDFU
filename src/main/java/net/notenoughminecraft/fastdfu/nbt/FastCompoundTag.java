@@ -1,5 +1,7 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import com.mojang.serialization.DataResult;
+import com.mojang.serialization.MapLike;
 import it.unimi.dsi.fastutil.objects.Object2ObjectOpenHashMap;
 
 import java.util.AbstractMap;
@@ -25,6 +27,8 @@ public final class FastCompoundTag implements FastTag {
     private FastTag[] values;
     private int size;
     private Object2ObjectOpenHashMap<String, FastTag> map;
+    // Fits in the existing 4-byte CompressedOops padding (28B -> 32B) with zero heap growth.
+    private DataResult<MapLike<FastTag>> cachedMapResult;
 
     public FastCompoundTag() {
     }
@@ -45,6 +49,12 @@ public final class FastCompoundTag implements FastTag {
         this.keys = keys;
         this.values = values;
         this.size = size;
+    }
+
+    private static FastCompoundTag fromOwnedMap(Object2ObjectOpenHashMap<String, FastTag> map) {
+        FastCompoundTag tag = new FastCompoundTag();
+        tag.map = map;
+        return tag;
     }
 
     public boolean isPromoted() {
@@ -250,6 +260,239 @@ public final class FastCompoundTag implements FastTag {
         return copy;
     }
 
+    /**
+     * Returns a lazily cached {@code DataResult.Success<MapLike<FastTag>>} view over {@code this}.
+     * Thread-safe via benign publication of {@code DataResult$Success} and {@code FastMapLike},
+     * both of which store only immutable {@code final} fields.
+     */
+    DataResult<MapLike<FastTag>> asMapDataResult() {
+        DataResult<MapLike<FastTag>> r = cachedMapResult;
+        if (r == null) {
+            r = DataResult.success(new FastNbtOps.FastMapLike(this));
+            cachedMapResult = r;
+        }
+        return r;
+    }
+
+    /**
+     * Single-pass persistent put: returns {@code this} when unchanged (identity or bit-exact
+     * numeric equality), otherwise allocates the exact target capacity once without a second
+     * {@code indexOf} or resize copy.
+     */
+    FastCompoundTag withPut(String key, FastTag value) {
+        Objects.requireNonNull(key, "CompoundTag key");
+        Objects.requireNonNull(value, "CompoundTag value");
+        if (map != null) {
+            FastTag old = map.get(key);
+            if (old != null && isSameOrExactNumeric(old, value)) {
+                return this;
+            }
+            Object2ObjectOpenHashMap<String, FastTag> cm = map.clone();
+            cm.put(key, value);
+            return fromOwnedMap(cm);
+        }
+        int idx = indexOf(key);
+        if (idx >= 0) {
+            if (isSameOrExactNumeric(values[idx], value)) {
+                return this;
+            }
+            String[] ck = Arrays.copyOf(keys, size);
+            FastTag[] cv = Arrays.copyOf(values, size);
+            cv[idx] = value;
+            return new FastCompoundTag(ck, cv, size);
+        }
+        if (size == PROMOTE_THRESHOLD) {
+            Object2ObjectOpenHashMap<String, FastTag> m = new Object2ObjectOpenHashMap<>(PROMOTE_THRESHOLD * 2);
+            for (int i = 0; i < size; i++) {
+                m.put(keys[i], values[i]);
+            }
+            m.put(key, value);
+            return fromOwnedMap(m);
+        }
+        int newSize = size + 1;
+        String[] ck = new String[newSize];
+        FastTag[] cv = new FastTag[newSize];
+        if (size > 0) {
+            System.arraycopy(keys, 0, ck, 0, size);
+            System.arraycopy(values, 0, cv, 0, size);
+        }
+        ck[size] = key;
+        cv[size] = value;
+        return new FastCompoundTag(ck, cv, newSize);
+    }
+
+    /**
+     * Single-pass persistent remove: returns {@code this} if absent, empty compound when removing
+     * the sole entry, or an exact {@code size - 1} copy preserving swap-with-last layout.
+     */
+    FastCompoundTag withoutKey(String key) {
+        if (map != null) {
+            if (!map.containsKey(key)) {
+                return this;
+            }
+            Object2ObjectOpenHashMap<String, FastTag> cm = map.clone();
+            cm.remove(key);
+            return fromOwnedMap(cm);
+        }
+        int idx = indexOf(key);
+        if (idx < 0) {
+            return this;
+        }
+        if (size == 1) {
+            return new FastCompoundTag();
+        }
+        int newSize = size - 1;
+        String[] ck = new String[newSize];
+        FastTag[] cv = new FastTag[newSize];
+        System.arraycopy(keys, 0, ck, 0, newSize);
+        System.arraycopy(values, 0, cv, 0, newSize);
+        if (idx != newSize) {
+            ck[idx] = keys[newSize];
+            cv[idx] = values[newSize];
+        }
+        return new FastCompoundTag(ck, cv, newSize);
+    }
+
+    /**
+     * Lazy copy-on-write persistent merge: returns {@code this} if every entry in {@code extra}
+     * is already present with an identical reference or bit-exact numeric tag, otherwise copies
+     * once with sufficient capacity to avoid resize copies.
+     */
+    FastCompoundTag withMerged(FastCompoundTag extra) {
+        int extraSize = extra.size();
+        if (extraSize == 0) {
+            return this;
+        }
+        if (extraSize == 1 && extra.map == null) {
+            return withPut(extra.keys[0], extra.values[0]);
+        }
+        if (map != null) {
+            return withMergedPromoted(extra);
+        }
+        if (size == 0) {
+            return extra.shallowCopy();
+        }
+        FastCompoundTag out = null;
+        Object2ObjectOpenHashMap<String, FastTag> extraMap = extra.map;
+        if (extraMap != null) {
+            int remaining = extraSize;
+            for (Map.Entry<String, FastTag> e : extraMap.object2ObjectEntrySet()) {
+                String ek = e.getKey();
+                FastTag ev = e.getValue();
+                if (out == null) {
+                    int idx = indexOf(ek);
+                    if (idx >= 0 && isSameOrExactNumeric(values[idx], ev)) {
+                        remaining--;
+                        continue;
+                    }
+                    out = shallowCopyWithExtra(remaining);
+                    if (idx >= 0) {
+                        out.putAtExistingOrMap(idx, ek, ev);
+                    } else {
+                        out.putUnique(ek, ev);
+                    }
+                } else {
+                    out.put(ek, ev);
+                }
+                remaining--;
+            }
+            return out != null ? out : this;
+        }
+        String[] ekArr = extra.keys;
+        FastTag[] evArr = extra.values;
+        for (int i = 0; i < extraSize; i++) {
+            String ek = ekArr[i];
+            FastTag ev = evArr[i];
+            if (out == null) {
+                int idx = indexOf(ek);
+                if (idx >= 0 && isSameOrExactNumeric(values[idx], ev)) {
+                    continue;
+                }
+                out = shallowCopyWithExtra(extraSize - i);
+                if (idx >= 0) {
+                    out.putAtExistingOrMap(idx, ek, ev);
+                } else {
+                    out.putUnique(ek, ev);
+                }
+            } else {
+                out.put(ek, ev);
+            }
+        }
+        return out != null ? out : this;
+    }
+
+    private FastCompoundTag withMergedPromoted(FastCompoundTag extra) {
+        Object2ObjectOpenHashMap<String, FastTag> cm = null;
+        Object2ObjectOpenHashMap<String, FastTag> extraMap = extra.map;
+        if (extraMap != null) {
+            for (Map.Entry<String, FastTag> e : extraMap.object2ObjectEntrySet()) {
+                String ek = e.getKey();
+                FastTag ev = e.getValue();
+                if (cm == null) {
+                    FastTag old = map.get(ek);
+                    if (old != null && isSameOrExactNumeric(old, ev)) {
+                        continue;
+                    }
+                    cm = map.clone();
+                }
+                cm.put(ek, ev);
+            }
+            return cm != null ? fromOwnedMap(cm) : this;
+        }
+        String[] ekArr = extra.keys;
+        FastTag[] evArr = extra.values;
+        int extraSize = extra.size;
+        for (int i = 0; i < extraSize; i++) {
+            String ek = ekArr[i];
+            FastTag ev = evArr[i];
+            if (cm == null) {
+                FastTag old = map.get(ek);
+                if (old != null && isSameOrExactNumeric(old, ev)) {
+                    continue;
+                }
+                cm = map.clone();
+            }
+            cm.put(ek, ev);
+        }
+        return cm != null ? fromOwnedMap(cm) : this;
+    }
+
+    FastCompoundTag shallowCopyWithExtra(int extra) {
+        if (map != null) {
+            return fromOwnedMap(map.clone());
+        }
+        if (size == 0) {
+            return new FastCompoundTag(extra);
+        }
+        long cap = (long) size + Math.max(0, extra);
+        if (cap > PROMOTE_THRESHOLD) {
+            int mapCap = (int) Math.min(Integer.MAX_VALUE / 2, Math.max(PROMOTE_THRESHOLD * 2L, cap));
+            Object2ObjectOpenHashMap<String, FastTag> m = new Object2ObjectOpenHashMap<>(mapCap);
+            for (int i = 0; i < size; i++) {
+                m.put(keys[i], values[i]);
+            }
+            return fromOwnedMap(m);
+        }
+        int flatCap = (int) cap;
+        FastCompoundTag copy = new FastCompoundTag();
+        copy.keys = Arrays.copyOf(keys, flatCap);
+        copy.values = Arrays.copyOf(values, flatCap);
+        copy.size = size;
+        return copy;
+    }
+
+    private void putAtExistingOrMap(int idx, String key, FastTag value) {
+        if (map != null) {
+            map.put(key, value);
+        } else {
+            values[idx] = value;
+        }
+    }
+
+    private static boolean isSameOrExactNumeric(FastTag old, FastTag value) {
+        return old == value || (old instanceof FastNumericTag && old.exactEquals(value));
+    }
+
     // Direct array access for package-internal fast paths (FastNbtIo, FastNbtOps, FastNbtBridge).
     String[] rawKeys() {
         return keys;
@@ -356,7 +599,7 @@ public final class FastCompoundTag implements FastTag {
     private int indexOf(String key) {
         String[] k = keys;
         int n = size;
-        if (k == null || n == 0) {
+        if (k == null || n == 0 || key == null) {
             return -1;
         }
         for (int i = 0; i < n; i++) {
@@ -364,8 +607,10 @@ public final class FastCompoundTag implements FastTag {
                 return i;
             }
         }
+        int len = key.length();
         for (int i = 0; i < n; i++) {
-            if (k[i].equals(key)) {
+            String ki = k[i];
+            if (ki.length() == len && ki.equals(key)) {
                 return i;
             }
         }

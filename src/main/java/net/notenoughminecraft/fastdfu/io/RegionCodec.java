@@ -12,9 +12,13 @@ import java.lang.foreign.SymbolLookup;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.MethodHandle;
 import java.lang.ref.Cleaner;
+import java.net.URI;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.GZIPInputStream;
@@ -644,25 +648,77 @@ public final class RegionCodec {
         static NativeBindings tryLoad() {
             Linker linker = Linker.nativeLinker();
             Arena arena = Arena.global();
-            String[] candidates = {
-                "/usr/lib/x86_64-linux-gnu/libdeflate.so.0",
-                "libdeflate.so.0",
-                System.mapLibraryName("deflate"),
-                "libdeflate.dll",
-                "libdeflate-0.dll",
-                "libdeflate.so"
-            };
+            Set<String> candidates = new LinkedHashSet<>();
+            addCandidate(candidates, System.getProperty("fastdfu.libdeflatePath"));
+            addCandidate(candidates, System.getenv("FASTDFU_LIBDEFLATE"));
+            Path codeSourceDir = resolveCodeSourceDir();
+            if (codeSourceDir != null) {
+                addCandidate(candidates, codeSourceDir.resolve(System.mapLibraryName("deflate")).toString());
+                addCandidate(candidates, codeSourceDir.resolve("libdeflate.dll").toString());
+                addCandidate(candidates, codeSourceDir.resolve("libdeflate-0.dll").toString());
+                addCandidate(candidates, codeSourceDir.resolve("libdeflate.so.0").toString());
+                addCandidate(candidates, codeSourceDir.resolve("libdeflate.so").toString());
+                addCandidate(candidates, codeSourceDir.resolve("libdeflate.dylib").toString());
+            }
+            addCandidate(candidates, "/usr/lib/x86_64-linux-gnu/libdeflate.so.0");
+            addCandidate(candidates, "libdeflate.so.0");
+            addCandidate(candidates, System.mapLibraryName("deflate"));
+            addCandidate(candidates, "libdeflate.dll");
+            addCandidate(candidates, "libdeflate-0.dll");
+            addCandidate(candidates, "libdeflate.so");
+            addCandidate(candidates, "/opt/homebrew/lib/libdeflate.dylib");
+            addCandidate(candidates, "/usr/local/lib/libdeflate.dylib");
             for (String candidate : candidates) {
                 try {
-                    SymbolLookup lookup = candidate.startsWith("/")
-                            ? SymbolLookup.libraryLookup(Path.of(candidate), arena)
-                            : SymbolLookup.libraryLookup(candidate, arena);
+                    SymbolLookup lookup;
+                    if (isPathLike(candidate)) {
+                        Path path = Path.of(candidate);
+                        if (!Files.isRegularFile(path)) {
+                            continue;
+                        }
+                        lookup = SymbolLookup.libraryLookup(path, arena);
+                    } else {
+                        lookup = SymbolLookup.libraryLookup(candidate, arena);
+                    }
                     return new NativeBindings(lookup, linker);
                 } catch (Throwable ignored) {
                     // Try next candidate or fall back cleanly to JDK zlib.
                 }
             }
             return null;
+        }
+
+        private static void addCandidate(Set<String> candidates, String raw) {
+            if (raw != null && !raw.isBlank()) {
+                candidates.add(raw.trim());
+            }
+        }
+
+        private static boolean isPathLike(String candidate) {
+            return candidate.startsWith("/")
+                    || candidate.indexOf('/') >= 0
+                    || candidate.indexOf('\\') >= 0
+                    || (candidate.length() >= 3
+                            && Character.isLetter(candidate.charAt(0))
+                            && candidate.charAt(1) == ':'
+                            && (candidate.charAt(2) == '\\' || candidate.charAt(2) == '/'));
+        }
+
+        private static Path resolveCodeSourceDir() {
+            try {
+                var pd = RegionCodec.class.getProtectionDomain();
+                if (pd == null || pd.getCodeSource() == null || pd.getCodeSource().getLocation() == null) {
+                    return null;
+                }
+                URI uri = pd.getCodeSource().getLocation().toURI();
+                if (!"file".equalsIgnoreCase(uri.getScheme())) {
+                    return null;
+                }
+                Path location = Path.of(uri);
+                return Files.isDirectory(location) ? location : location.getParent();
+            } catch (Throwable ignored) {
+                return null;
+            }
         }
 
         MemorySegment allocCompressor(int level) {
