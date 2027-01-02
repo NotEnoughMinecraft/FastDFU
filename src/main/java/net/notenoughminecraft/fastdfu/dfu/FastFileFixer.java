@@ -303,6 +303,7 @@ public final class FastFileFixer {
         // Zero-DFU fast path for 1.21.11 (4671) -> 26.4.1 (5141) (avoids loading DataFixers/SharedConstants!).
         if (allowFastPath
                 && targetVersion == FastPath1_21_11.TO_VERSION
+                && initialDataVersion == FastPath1_21_11.FROM_VERSION
                 && FastPath1_21_11.canHandleLevel(initialDataVersion, FILE_FIXER_INTRODUCED_VERSION)
                 && FastPath1_21_11.canHandleLevel(FILE_FIXER_INTRODUCED_VERSION, HARDCORE_SPECTATOR_FIX_VERSION)
                 && FastPath1_21_11.canHandleLevel(HARDCORE_SPECTATOR_FIX_VERSION, targetVersion)) {
@@ -324,17 +325,7 @@ public final class FastFileFixer {
 
             // 4. Final 5141 level.dat update + delete level.dat_old & session.lock.
             FastPath1_21_11.upgradeLevel(levelData, HARDCORE_SPECTATOR_FIX_VERSION, targetVersion);
-            levelData.putInt("DataVersion", targetVersion);
-            levelData.putLong("LastPlayed", epochMillis);
-            FastCompoundTag versionTag = new FastCompoundTag(4);
-            versionTag.putString("Name", StandaloneDfu.TARGET_VERSION_NAME);
-            versionTag.putInt("Id", targetVersion);
-            versionTag.putBoolean("Snapshot", !StandaloneDfu.TARGET_STABLE);
-            versionTag.putString("Series", StandaloneDfu.TARGET_SERIES);
-            levelData.put("Version", versionTag);
-            FastCompoundTag outRoot = new FastCompoundTag(1);
-            outRoot.put("Data", levelData);
-            writeCompressedFastTagAtomic(levelDatPath, outRoot, deflateLevel);
+            writeTargetLevelDatFast(levelDatPath, levelData, targetVersion, deflateLevel, epochMillis);
             Files.deleteIfExists(worldDir.resolve("level.dat_old"));
             Files.deleteIfExists(worldDir.resolve("session.lock"));
 
@@ -354,12 +345,29 @@ public final class FastFileFixer {
                     elapsedFileFixMs(start, initBeforeMs));
         }
 
-        // Fast no-DFU generator extraction when no file fixes are needed (e.g., 26.4.1 worlds).
-        if (!(effectiveFrom < HARDCORE_SPECTATOR_FIX_VERSION && effectiveFrom < targetVersion)) {
+        // Fast no-DFU generator extraction when already at or above targetVersion (e.g., 26.4.1 worlds).
+        if (effectiveFrom >= targetVersion) {
             extractDimensionGeneratorsFast(worldDir, targetVersion, dimGenerators);
             return new FileFixResult(
                     initialDataVersion,
                     false,
+                    legacyIndex,
+                    dimGenerators,
+                    observedVersions,
+                    elapsedFileFixMs(start, initBeforeMs));
+        }
+
+        // After the last FileFix (4899), no file moves run, but level.dat metadata still needs
+        // updating to targetVersion (and level.dat_old/session.lock cleanup).
+        if (effectiveFrom >= HARDCORE_SPECTATOR_FIX_VERSION
+                && isZeroFixLevelTransition(effectiveFrom, targetVersion)) {
+            writeTargetLevelDatFast(levelDatPath, rawLevelDataFast, targetVersion, deflateLevel, epochMillis);
+            Files.deleteIfExists(worldDir.resolve("level.dat_old"));
+            Files.deleteIfExists(worldDir.resolve("session.lock"));
+            extractDimensionGeneratorsFast(worldDir, targetVersion, dimGenerators);
+            return new FileFixResult(
+                    initialDataVersion,
+                    true,
                     legacyIndex,
                     dimGenerators,
                     observedVersions,
@@ -737,6 +745,25 @@ public final class FastFileFixer {
         byte[] raw = FastNbtIo.write(tag);
         byte[] gz = RegionCodec.compressGzip(raw, deflateLevel);
         AtomicFiles.writeAtomic(path, gz);
+    }
+
+    private static void writeTargetLevelDatFast(
+            Path levelDatPath,
+            FastCompoundTag levelData,
+            int targetVersion,
+            int deflateLevel,
+            long epochMillis) throws IOException {
+        levelData.putInt("DataVersion", targetVersion);
+        levelData.putLong("LastPlayed", epochMillis);
+        FastCompoundTag versionTag = new FastCompoundTag(4);
+        versionTag.putString("Name", StandaloneDfu.TARGET_VERSION_NAME);
+        versionTag.putInt("Id", targetVersion);
+        versionTag.putBoolean("Snapshot", !StandaloneDfu.TARGET_STABLE);
+        versionTag.putString("Series", StandaloneDfu.TARGET_SERIES);
+        levelData.put("Version", versionTag);
+        FastCompoundTag outRoot = new FastCompoundTag(1);
+        outRoot.put("Data", levelData);
+        writeCompressedFastTagAtomic(levelDatPath, outRoot, deflateLevel);
     }
 
     private static void collectLegacyStructures(
