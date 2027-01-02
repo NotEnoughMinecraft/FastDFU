@@ -152,7 +152,25 @@ public final class ChunkPipeline {
             long chunksLegacyMerged,
             long bytesRead,
             long bytesWritten,
-            double durationMs) {
+            double durationMs,
+            double workMs) {
+        public CategoryStats(
+                long regionFiles,
+                long regionFilesWritten,
+                long chunksTotal,
+                long chunksConverted,
+                long chunksSkipped,
+                long chunksPoiPatched,
+                long chunksFastPath,
+                long chunksFastPathBailouts,
+                long chunksLegacyMerged,
+                long bytesRead,
+                long bytesWritten,
+                double durationMs) {
+            this(regionFiles, regionFilesWritten, chunksTotal, chunksConverted, chunksSkipped,
+                    chunksPoiPatched, chunksFastPath, chunksFastPathBailouts, chunksLegacyMerged,
+                    bytesRead, bytesWritten, durationMs, durationMs);
+        }
     }
 
     public record PipelineResult(
@@ -161,7 +179,18 @@ public final class ChunkPipeline {
             CategoryStats poi,
             CategoryStats region,
             long totalPosWarnings,
-            double totalDurationMs) {
+            double totalDurationMs,
+            boolean overlapped) {
+        public PipelineResult(
+                int dimensionsDiscovered,
+                CategoryStats entities,
+                CategoryStats poi,
+                CategoryStats region,
+                long totalPosWarnings,
+                double totalDurationMs) {
+            this(dimensionsDiscovered, entities, poi, region, totalPosWarnings, totalDurationMs, false);
+        }
+
         public long totalChunks() {
             return entities.chunksTotal + poi.chunksTotal + region.chunksTotal;
         }
@@ -226,7 +255,7 @@ public final class ChunkPipeline {
         final AtomicLong bytesRead = new AtomicLong();
         final AtomicLong bytesWritten = new AtomicLong();
 
-        CategoryStats freeze(double durationMs) {
+        CategoryStats freeze(double durationMs, double workMs) {
             return new CategoryStats(
                     regionFiles.get(),
                     regionFilesWritten.get(),
@@ -239,7 +268,8 @@ public final class ChunkPipeline {
                     chunksLegacyMerged.get(),
                     bytesRead.get(),
                     bytesWritten.get(),
-                    durationMs);
+                    durationMs,
+                    workMs);
         }
     }
 
@@ -270,12 +300,38 @@ public final class ChunkPipeline {
                 double elapsedSec) {
         }
 
+        default void onUnifiedProgress(
+                int doneFiles,
+                int totalFiles,
+                long doneBytes,
+                long totalBytes,
+                long doneChunks,
+                int entDone,
+                int entTotal,
+                int poiDone,
+                int poiTotal,
+                int regDone,
+                int regTotal,
+                double elapsedSec) {
+        }
+
         default void onCategoryFinish(
                 Category category,
                 int totalFiles,
                 long totalBytes,
                 long totalChunks,
                 double elapsedSec) {
+        }
+
+        default void onCategoryFinish(
+                Category category,
+                int totalFiles,
+                long totalBytes,
+                long totalChunks,
+                double elapsedSec,
+                boolean overlapped,
+                double workSec) {
+            onCategoryFinish(category, totalFiles, totalBytes, totalChunks, elapsedSec);
         }
 
         default void onWarning(String message) {
@@ -339,7 +395,19 @@ public final class ChunkPipeline {
         AtomicLong posWarningsLogged = new AtomicLong();
         Object listenerLock = new Object();
 
-        if (threads <= 1 || allTasks.size() <= 1) {
+        int nonEmptyCategories = 0;
+        for (CategoryState cs : catStates) {
+            if (cs.totalFiles > 0) {
+                nonEmptyCategories++;
+            }
+        }
+        boolean runUnified = !(threads <= 1 || allTasks.size() <= 1);
+        boolean overlapped = runUnified && nonEmptyCategories > 1;
+        for (CategoryState cs : catStates) {
+            cs.overlapped = overlapped;
+        }
+
+        if (!runUnified) {
             for (Category category : Category.values()) {
                 CategoryState cs = catStates[category.ordinal()];
                 if (cs.totalFiles == 0) {
@@ -360,7 +428,7 @@ public final class ChunkPipeline {
                 synchronized (listenerLock) {
                     effectiveListener.onCategoryStart(category, cs.totalFiles, cs.totalBytes);
                 }
-                Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, category);
+                Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, category, catStart, false);
                 try {
                     for (RegionTask task : tasks) {
                         processRegion(task, options, split2730, split2975, split3700, split3839, writeTimestamp, null,
@@ -372,6 +440,7 @@ public final class ChunkPipeline {
                 }
                 long catEnd = System.nanoTime();
                 cs.endNanos.set(catEnd);
+                cs.workNanos.add(catEnd - catStart);
                 synchronized (listenerLock) {
                     effectiveListener.onCategoryFinish(
                             category, cs.totalFiles, cs.totalBytes, cs.stats.chunksTotal.get(),
@@ -408,7 +477,7 @@ public final class ChunkPipeline {
                 t.setDaemon(true);
                 return t;
             });
-            Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, null);
+            Thread ticker = startProgressTicker(effectiveListener, listenerLock, catStates, null, totalStart, overlapped);
             try {
                 executeUnified(allTasks, catStates, options, split2730, split2975, split3700, split3839,
                         writeTimestamp, threads, pool, posWarnings, posWarningsLogged, effectiveListener, listenerLock);
@@ -433,7 +502,8 @@ public final class ChunkPipeline {
                 catStates[Category.POI.ordinal()].freeze(),
                 catStates[Category.REGION.ordinal()].freeze(),
                 totalPosWarnings,
-                (System.nanoTime() - totalStart) / 1_000_000.0);
+                (System.nanoTime() - totalStart) / 1_000_000.0,
+                overlapped);
     }
 
     private static long estimatedTaskWeight(RegionTask task) {
@@ -452,6 +522,8 @@ public final class ChunkPipeline {
         final AtomicInteger remainingFiles;
         final AtomicLong startNanos = new AtomicLong();
         final AtomicLong endNanos = new AtomicLong();
+        final LongAdder workNanos = new LongAdder();
+        volatile boolean overlapped;
         final MutableStats stats = new MutableStats();
         final CategoryProgress progress = new CategoryProgress();
 
@@ -478,8 +550,10 @@ public final class ChunkPipeline {
                 endNanos.set(end);
                 long start = startNanos.get();
                 double elapsedSec = start > 0L ? (end - start) / 1_000_000_000.0 : 0.0;
+                double workSec = workNanos.sum() / 1_000_000_000.0;
                 synchronized (listenerLock) {
-                    listener.onCategoryFinish(category, totalFiles, totalBytes, stats.chunksTotal.get(), elapsedSec);
+                    listener.onCategoryFinish(
+                            category, totalFiles, totalBytes, stats.chunksTotal.get(), elapsedSec, overlapped, workSec);
                 }
             }
         }
@@ -488,7 +562,8 @@ public final class ChunkPipeline {
             long start = startNanos.get();
             long end = endNanos.get();
             double ms = (start > 0L && end >= start) ? (end - start) / 1_000_000.0 : 0.0;
-            return stats.freeze(ms);
+            double workMs = workNanos.sum() / 1_000_000.0;
+            return stats.freeze(ms, workMs);
         }
     }
 
@@ -528,7 +603,9 @@ public final class ChunkPipeline {
             ProgressListener listener,
             Object listenerLock,
             CategoryState[] catStates,
-            Category fixedCategory) {
+            Category fixedCategory,
+            long pipelineStartNanos,
+            boolean unifiedProgress) {
         if (listener == ProgressListener.NONE) {
             return null;
         }
@@ -538,6 +615,39 @@ public final class ChunkPipeline {
                 LockSupport.parkNanos(intervalNanos);
                 if (Thread.currentThread().isInterrupted()) {
                     break;
+                }
+                if (unifiedProgress) {
+                    CategoryState ent = catStates[Category.ENTITIES.ordinal()];
+                    CategoryState poi = catStates[Category.POI.ordinal()];
+                    CategoryState reg = catStates[Category.REGION.ordinal()];
+                    int entDone = ent.progress.doneFiles.get();
+                    int poiDone = poi.progress.doneFiles.get();
+                    int regDone = reg.progress.doneFiles.get();
+                    int doneFiles = entDone + poiDone + regDone;
+                    int totalFiles = ent.totalFiles + poi.totalFiles + reg.totalFiles;
+                    long doneBytes = ent.progress.effectiveDoneBytes(ent.totalBytes)
+                            + poi.progress.effectiveDoneBytes(poi.totalBytes)
+                            + reg.progress.effectiveDoneBytes(reg.totalBytes);
+                    long totalBytes = ent.totalBytes + poi.totalBytes + reg.totalBytes;
+                    long doneChunks = ent.progress.doneChunks.sum()
+                            + poi.progress.doneChunks.sum()
+                            + reg.progress.doneChunks.sum();
+                    if (totalFiles == 0 || (ent.remainingFiles.get() <= 0
+                            && poi.remainingFiles.get() <= 0 && reg.remainingFiles.get() <= 0)) {
+                        continue;
+                    }
+                    double elapsedSec = (System.nanoTime() - pipelineStartNanos) / 1_000_000_000.0;
+                    synchronized (listenerLock) {
+                        if (ent.remainingFiles.get() > 0 || poi.remainingFiles.get() > 0 || reg.remainingFiles.get() > 0) {
+                            listener.onUnifiedProgress(
+                                    doneFiles, totalFiles, doneBytes, totalBytes, doneChunks,
+                                    entDone, ent.totalFiles,
+                                    poiDone, poi.totalFiles,
+                                    regDone, reg.totalFiles,
+                                    elapsedSec);
+                        }
+                    }
+                    continue;
                 }
                 CategoryState active = null;
                 if (fixedCategory != null) {
@@ -654,8 +764,10 @@ public final class ChunkPipeline {
                             CategoryState cs = catStates[task.category().ordinal()];
                             cs.markStarted();
                             cs.stats.bytesRead.addAndGet(task.fileSize());
+                            long readStart = System.nanoTime();
                             McaFile mca = McaFile.read(task.mcaPath(), task.rx(), task.rz());
                             List<McaFile.ChunkSlot> slots = mca.presentChunks();
+                            cs.workNanos.add(System.nanoTime() - readStart);
                             if (slots.isEmpty()) {
                                 // Vanilla skips region files with 0 valid chunks even with --recreateRegionFiles.
                                 cs.markFileDone(task.fileSize(), remainingTotal, listener, listenerLock);
@@ -730,26 +842,35 @@ public final class ChunkPipeline {
             AtomicReference<Throwable> firstError,
             ProgressListener listener,
             Object listenerLock) throws IOException {
-        while (firstError.get() == null) {
-            int i = ar.nextChunk.getAndIncrement();
-            if (i >= ar.count) {
-                return;
-            }
-            ar.outcomes[i] = processChunk(
-                    ar.task, ar.slots.get(i), options, split2730, split2975, split3700, split3839, writeTimestamp,
-                    posWarningsLogged, listener);
-            ar.cs.progress.doneChunks.increment();
-            if (ar.remainingChunks.decrementAndGet() == 0) {
-                activeRegions.remove(ar);
-                try {
-                    finalizeRegion(ar.task, ar.slots, ar.previousExternalKeys, ar.outcomes, options, ar.cs.stats,
-                            posWarnings);
-                } finally {
-                    ar.outcomes = null;
-                    ar.slots = null;
-                    ar.cs.markFileDone(ar.task.fileSize(), remainingTotal, listener, listenerLock);
+        long sliceStart = System.nanoTime();
+        boolean completedRegion = false;
+        try {
+            while (firstError.get() == null) {
+                int i = ar.nextChunk.getAndIncrement();
+                if (i >= ar.count) {
+                    return;
                 }
-                return;
+                ar.outcomes[i] = processChunk(
+                        ar.task, ar.slots.get(i), options, split2730, split2975, split3700, split3839, writeTimestamp,
+                        posWarningsLogged, listener);
+                ar.cs.progress.doneChunks.increment();
+                if (ar.remainingChunks.decrementAndGet() == 0) {
+                    activeRegions.remove(ar);
+                    completedRegion = true;
+                    try {
+                        finalizeRegion(ar.task, ar.slots, ar.previousExternalKeys, ar.outcomes, options, ar.cs.stats,
+                                posWarnings);
+                    } finally {
+                        ar.outcomes = null;
+                        ar.slots = null;
+                    }
+                    return;
+                }
+            }
+        } finally {
+            ar.cs.workNanos.add(System.nanoTime() - sliceStart);
+            if (completedRegion) {
+                ar.cs.markFileDone(ar.task.fileSize(), remainingTotal, listener, listenerLock);
             }
         }
     }

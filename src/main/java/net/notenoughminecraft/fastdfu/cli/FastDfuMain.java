@@ -320,6 +320,51 @@ public final class FastDfuMain {
         }
 
         @Override
+        public void onUnifiedProgress(
+                int doneFiles,
+                int totalFiles,
+                long doneBytes,
+                long totalBytes,
+                long doneChunks,
+                int entDone,
+                int entTotal,
+                int poiDone,
+                int poiTotal,
+                int regDone,
+                int regTotal,
+                double elapsedSec) {
+            double progress = totalBytes > 0
+                    ? Math.min(1.0, (double) doneBytes / totalBytes)
+                    : (totalFiles > 0 ? Math.min(1.0, (double) doneFiles / totalFiles) : 1.0);
+            int pct = Math.min(99, (int) (progress * 100.0));
+            String eta = totalBytes > 0
+                    ? ProgressLogger.formatEta(doneBytes, totalBytes, elapsedSec)
+                    : ProgressLogger.formatEta(doneFiles, totalFiles, elapsedSec);
+            String rate = elapsedSec > 0.05 && doneBytes > 0
+                    ? ProgressLogger.formatBytes((long) (doneBytes / elapsedSec)) + "/s"
+                    : (elapsedSec > 0.05 && doneChunks > 0
+                            ? String.format(Locale.ROOT, "%.0f ch/s", doneChunks / elapsedSec)
+                            : "--");
+            StringBuilder sb = new StringBuilder(160);
+            sb.append(String.format(Locale.ROOT,
+                    "[chunks] %d%% (%d/%d files, %s/%s, %,d chunks)",
+                    pct, doneFiles, totalFiles,
+                    ProgressLogger.formatBytes(doneBytes), ProgressLogger.formatBytes(totalBytes),
+                    doneChunks));
+            if (entTotal > 0) {
+                sb.append(" | ent ").append(entDone).append('/').append(entTotal);
+            }
+            if (poiTotal > 0) {
+                sb.append(" | poi ").append(poiDone).append('/').append(poiTotal);
+            }
+            if (regTotal > 0) {
+                sb.append(" | reg ").append(regDone).append('/').append(regTotal);
+            }
+            sb.append(" | ").append(rate).append(" | ETA ").append(eta);
+            live.update(sb.toString(), false);
+        }
+
+        @Override
         public void onCategoryFinish(
                 ChunkPipeline.Category category,
                 int totalFiles,
@@ -334,6 +379,27 @@ public final class FastDfuMain {
                     category.folderName, totalFiles, totalFiles,
                     ProgressLogger.formatBytes(totalBytes), totalChunks,
                     ProgressLogger.formatDuration(elapsedSec), rate));
+        }
+
+        @Override
+        public void onCategoryFinish(
+                ChunkPipeline.Category category,
+                int totalFiles,
+                long totalBytes,
+                long totalChunks,
+                double elapsedSec,
+                boolean overlapped,
+                double workSec) {
+            if (!overlapped) {
+                onCategoryFinish(category, totalFiles, totalBytes, totalChunks, elapsedSec);
+                return;
+            }
+            live.finish(String.format(Locale.ROOT,
+                    "[%s] 100%% (%d/%d files, %s, %,d chunks) in %s span (overlapped, %s cpu)",
+                    category.folderName, totalFiles, totalFiles,
+                    ProgressLogger.formatBytes(totalBytes), totalChunks,
+                    ProgressLogger.formatDuration(elapsedSec),
+                    ProgressLogger.formatDuration(workSec)));
         }
 
         @Override
@@ -403,10 +469,20 @@ public final class FastDfuMain {
                 "  world: %s (from DataVersion=%d, dims=%d, fileFixes=%s, legacyChunks=%d)%n",
                 workDir, fileFix.initialDataVersion(), r.dimensionsDiscovered(),
                 fileFix.fileFixesRan(), fileFix.legacyStructures().totalAffectedChunks());
-        System.out.printf(Locale.ROOT,
-                "  timing: copy=%.1f ms | init=%.1f ms | filefix=%.1f ms | prewarm=%.1f ms | entities=%.1f ms | poi=%.1f ms | region=%.1f ms | TOTAL=%.1f ms%n",
-                copyMs, initMs, fileFix.durationMs(), prewarmMs,
-                r.entities().durationMs(), r.poi().durationMs(), r.region().durationMs(), totalMs);
+        if (r.overlapped()) {
+            System.out.printf(Locale.ROOT,
+                    "  timing: copy=%.1f ms | init=%.1f ms | filefix=%.1f ms | prewarm=%.1f ms | pipeline=%.1f ms (parallel: entities=%.1f ms [cpu %.1f ms], poi=%.1f ms [cpu %.1f ms], region=%.1f ms [cpu %.1f ms]) | TOTAL=%.1f ms%n",
+                    copyMs, initMs, fileFix.durationMs(), prewarmMs, r.totalDurationMs(),
+                    r.entities().durationMs(), r.entities().workMs(),
+                    r.poi().durationMs(), r.poi().workMs(),
+                    r.region().durationMs(), r.region().workMs(),
+                    totalMs);
+        } else {
+            System.out.printf(Locale.ROOT,
+                    "  timing: copy=%.1f ms | init=%.1f ms | filefix=%.1f ms | prewarm=%.1f ms | entities=%.1f ms | poi=%.1f ms | region=%.1f ms | TOTAL=%.1f ms%n",
+                    copyMs, initMs, fileFix.durationMs(), prewarmMs,
+                    r.entities().durationMs(), r.poi().durationMs(), r.region().durationMs(), totalMs);
+        }
         System.out.printf(Locale.ROOT,
                 "  chunks: total=%d converted=%d skipped=%d fastPath=%d bailouts=%d (entities=%d/%d [fp=%d, bail=%d], poi=%d/%d [patched=%d], region=%d/%d [fp=%d, bail=%d, legacyMerged=%d], posWarnings=%d)%n",
                 r.totalChunks(), r.totalConverted(), r.totalSkipped(), r.totalFastPath(), r.totalFastPathBailouts(),
@@ -458,6 +534,7 @@ public final class FastDfuMain {
         appendField(sb, 2, "split2975", split2975Enabled, true);
         appendField(sb, 2, "split3700", split3700Enabled, true);
         appendField(sb, 2, "split3839", split3839Enabled, true);
+        appendField(sb, 2, "overlapped", r.overlapped(), true);
         appendField(sb, 2, "foldPatched", DfuPatchAgent.isFoldPatched(), true);
         appendField(sb, 2, "compPatched", DfuPatchAgent.isCompPatched(), true);
         appendField(sb, 2, "applyPatched", DfuPatchAgent.isApplyPatched(), true);
@@ -474,6 +551,7 @@ public final class FastDfuMain {
         appendField(sb, 4, "poi", fmt(r.poi().durationMs(), 3), true);
         appendField(sb, 4, "region", fmt(r.region().durationMs(), 3), true);
         appendField(sb, 4, "pipeline", fmt(r.totalDurationMs(), 3), true);
+        appendField(sb, 4, "pipelineMs", fmt(r.totalDurationMs(), 3), true);
         appendField(sb, 4, "total", fmt(totalMs, 3), false);
         sb.append("  },\n");
         sb.append("  \"chunks\": {\n");
@@ -513,10 +591,10 @@ public final class FastDfuMain {
 
     private static String categoryJson(ChunkPipeline.CategoryStats s) {
         return String.format(Locale.ROOT,
-                "{\"regionFiles\":%d,\"regionFilesWritten\":%d,\"total\":%d,\"converted\":%d,\"skipped\":%d,\"poiPatched\":%d,\"fastPath\":%d,\"fastPathBailouts\":%d,\"legacyMerged\":%d,\"bytesRead\":%d,\"bytesWritten\":%d,\"durationMs\":%.3f}",
+                "{\"regionFiles\":%d,\"regionFilesWritten\":%d,\"total\":%d,\"converted\":%d,\"skipped\":%d,\"poiPatched\":%d,\"fastPath\":%d,\"fastPathBailouts\":%d,\"legacyMerged\":%d,\"bytesRead\":%d,\"bytesWritten\":%d,\"durationMs\":%.3f,\"workMs\":%.3f}",
                 s.regionFiles(), s.regionFilesWritten(), s.chunksTotal(), s.chunksConverted(),
                 s.chunksSkipped(), s.chunksPoiPatched(), s.chunksFastPath(), s.chunksFastPathBailouts(), s.chunksLegacyMerged(),
-                s.bytesRead(), s.bytesWritten(), s.durationMs());
+                s.bytesRead(), s.bytesWritten(), s.durationMs(), s.workMs());
     }
 
     private static String jsonString(String value) {
