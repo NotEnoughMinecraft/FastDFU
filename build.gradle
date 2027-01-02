@@ -1,8 +1,4 @@
-import groovy.json.JsonSlurper
-import java.nio.file.Files
-import java.nio.file.StandardCopyOption
-import java.security.MessageDigest
-import java.util.zip.ZipFile
+import net.notenoughminecraft.build.PrepareVanillaTask
 
 plugins {
     id 'java'
@@ -11,20 +7,13 @@ plugins {
 group = 'net.notenoughminecraft'
 version = '0.1.0'
 
-def mcVersion = '26.4.1'
-def manifestUrl = 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json'
-def serverJarRel = "META-INF/versions/${mcVersion}/server-${mcVersion}.jar"
-def libsPrefix = 'META-INF/libraries/'
+base {
+    archivesName = 'fastdfu'
+}
 
-def mcDirPath = (findProperty('mcDir') ?: System.getenv('FASTDFU_MC_DIR') ?: file('.local/mc').absolutePath).toString()
-def mcDir = file(mcDirPath)
-def mcUnpackedPath = (findProperty('mcUnpacked') ?: System.getenv('FASTDFU_MC_UNPACKED') ?: new File(mcDir, "${mcVersion}/unpacked").absolutePath).toString()
-def mcUnpackedDir = file(mcUnpackedPath)
-def mcServerJar = new File(mcUnpackedDir, serverJarRel)
-def mcLibsDir = new File(mcUnpackedDir, libsPrefix)
-def fetchProp = findProperty('fetchVanilla')
-def allowFetch = !gradle.startParameter.offline && (fetchProp == null || Boolean.parseBoolean(fetchProp.toString()))
-def noStandalone = Boolean.parseBoolean((findProperty('noStandalone') ?: 'false').toString())
+repositories {
+    mavenCentral()
+}
 
 java {
     toolchain {
@@ -32,128 +21,25 @@ java {
     }
 }
 
-def sha1Hex = { File f ->
-    MessageDigest md = MessageDigest.getInstance('SHA-1')
-    f.withInputStream { input ->
-        byte[] buf = new byte[65536]
-        int n
-        while ((n = input.read(buf)) >= 0) {
-            if (n > 0) {
-                md.update(buf, 0, n)
-            }
-        }
-    }
-    md.digest().collect { String.format('%02x', it & 0xff) }.join()
-}
+def mcVersion = providers.gradleProperty('mcVersion').get()
+def mcDir = file(providers.gradleProperty('mcDir')
+    .orElse(providers.environmentVariable('FASTDFU_MC_DIR'))
+    .orElse(layout.projectDirectory.dir('.local/mc').asFile.absolutePath))
+def mcUnpackedDir = file(providers.gradleProperty('mcUnpacked')
+    .orElse(providers.environmentVariable('FASTDFU_MC_UNPACKED'))
+    .orElse(new File(mcDir, "${mcVersion}/unpacked").absolutePath))
+def mcServerJar = new File(mcUnpackedDir, "META-INF/versions/${mcVersion}/server-${mcVersion}.jar")
+def mcLibsDir = new File(mcUnpackedDir, 'META-INF/libraries')
 
-def downloadFile = { String urlStr, File dest ->
-    dest.parentFile.mkdirs()
-    File tmp = new File(dest.parentFile, dest.name + '.tmp')
-    try {
-        URI.create(urlStr).toURL().withInputStream { input ->
-            tmp.withOutputStream { out ->
-                input.transferTo(out)
-            }
-        }
-        Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
-    } finally {
-        if (tmp.exists()) {
-            tmp.delete()
-        }
-    }
-}
-
-def prepareVanilla = tasks.register('prepareVanilla') {
+def prepareVanilla = tasks.register('prepareVanilla', PrepareVanillaTask) {
     group = 'build setup'
     description = "Downloads (if missing) and unpacks Minecraft ${mcVersion} server.jar into .local/mc/"
-    outputs.dir(mcUnpackedDir)
+    it.mcVersion = mcVersion
+    it.allowFetch = !gradle.startParameter.offline
+    it.mcDir = mcDir
+    it.unpackedDir = mcUnpackedDir
     outputs.upToDateWhen {
-        mcServerJar.isFile() && mcLibsDir.isDirectory() && !fileTree(dir: mcLibsDir, include: '**/*.jar').isEmpty()
-    }
-
-    doLast {
-        if (mcServerJar.isFile() && mcLibsDir.isDirectory() && !fileTree(dir: mcLibsDir, include: '**/*.jar').isEmpty()) {
-            return
-        }
-
-        File verDir = new File(mcDir, mcVersion)
-        File bundlerJar = new File(verDir, 'server.jar')
-        if (!bundlerJar.isFile()) {
-            if (!allowFetch) {
-                throw new GradleException(
-                    "Missing unpacked Minecraft ${mcVersion} jars under ${mcUnpackedDir} and missing ${bundlerJar}. " +
-                    "Run without --offline / -PfetchVanilla=false to download automatically."
-                )
-            }
-            verDir.mkdirs()
-            File manifestFile = new File(mcDir, 'version_manifest_v2.json')
-            if (!manifestFile.isFile() || manifestFile.length() == 0L || System.getenv('REFRESH_MANIFEST') == '1') {
-                logger.lifecycle("Fetching Mojang version manifest...")
-                downloadFile(manifestUrl, manifestFile)
-            }
-            def manifest = new JsonSlurper().parse(manifestFile, 'UTF-8')
-            def verEntry = manifest.versions?.find { it.id == mcVersion }
-            if (verEntry == null || !verEntry.url) {
-                throw new GradleException("Minecraft version '${mcVersion}' not found in Mojang manifest.")
-            }
-
-            File metaFile = new File(verDir, 'version.json')
-            if (!metaFile.isFile() || metaFile.length() == 0L) {
-                downloadFile(verEntry.url.toString(), metaFile)
-            }
-            def meta = new JsonSlurper().parse(metaFile, 'UTF-8')
-            String srvUrl = meta.downloads.server.url.toString()
-            String srvSha1 = meta.downloads.server.sha1.toString().toLowerCase(Locale.ROOT)
-
-            if (!bundlerJar.isFile() || bundlerJar.length() == 0L || sha1Hex(bundlerJar) != srvSha1) {
-                logger.lifecycle("[${mcVersion}] Downloading server.jar...")
-                File tmpJar = new File(verDir, 'server.jar.tmp')
-                try {
-                    downloadFile(srvUrl, tmpJar)
-                    String gotSha1 = sha1Hex(tmpJar)
-                    if (gotSha1 != srvSha1) {
-                        throw new GradleException("SHA-1 mismatch for ${mcVersion} (expected ${srvSha1}, got ${gotSha1})")
-                    }
-                    Files.move(tmpJar.toPath(), bundlerJar.toPath(), StandardCopyOption.REPLACE_EXISTING)
-                } finally {
-                    if (tmpJar.exists()) {
-                        tmpJar.delete()
-                    }
-                }
-                logger.lifecycle("[${mcVersion}] Downloaded and verified: ${bundlerJar}")
-            }
-        }
-
-        logger.lifecycle("Unpacking ${bundlerJar} -> ${mcUnpackedDir}")
-        delete(mcUnpackedDir)
-        mcUnpackedDir.mkdirs()
-        def rootPath = mcUnpackedDir.toPath().toAbsolutePath().normalize()
-        new ZipFile(bundlerJar).withCloseable { zf ->
-            if (zf.getEntry(serverJarRel) == null) {
-                throw new GradleException("${bundlerJar} does not contain ${serverJarRel}")
-            }
-            zf.entries().each { entry ->
-                String name = entry.name
-                if (entry.directory) {
-                    return
-                }
-                boolean wanted = name == serverJarRel
-                    || name == 'META-INF/versions.list'
-                    || name == 'META-INF/libraries.list'
-                    || (name.startsWith(libsPrefix) && name.endsWith('.jar'))
-                if (!wanted) {
-                    return
-                }
-                def targetPath = rootPath.resolve(name).normalize()
-                if (!targetPath.startsWith(rootPath)) {
-                    throw new GradleException("Unsafe archive entry path: ${name}")
-                }
-                Files.createDirectories(targetPath.parent)
-                zf.getInputStream(entry).withCloseable { input ->
-                    Files.copy(input, targetPath, StandardCopyOption.REPLACE_EXISTING)
-                }
-            }
-        }
+        PrepareVanillaTask.isReady(mcServerJar, mcLibsDir)
     }
 }
 
@@ -177,7 +63,11 @@ def mcClasspath = files({
 
 dependencies {
     compileOnly mcClasspath
-    testCompileOnly mcClasspath
+
+    testImplementation mcClasspath
+    testImplementation platform(libs.junit.bom)
+    testImplementation libs.junit.jupiter
+    testRuntimeOnly libs.junit.platform.launcher
 }
 
 def baseManifestAttributes = [
@@ -189,22 +79,16 @@ def baseManifestAttributes = [
     'Enable-Native-Access'  : 'ALL-UNNAMED',
 ]
 
-tasks.named('compileJava', JavaCompile) {
-    dependsOn(prepareVanilla)
+tasks.withType(JavaCompile).configureEach {
     options.release = 25
     options.encoding = 'UTF-8'
+}
+
+tasks.named('compileJava', JavaCompile) {
     options.compilerArgs.add('-Xlint:deprecation')
 }
 
-tasks.named('compileTestJava', JavaCompile) {
-    dependsOn(prepareVanilla)
-    options.release = 25
-    options.encoding = 'UTF-8'
-}
-
 def jarTask = tasks.named('jar', Jar) {
-    archiveFileName = 'fastdfu.jar'
-    destinationDirectory = layout.buildDirectory
     manifest {
         attributes(baseManifestAttributes)
     }
@@ -212,10 +96,8 @@ def jarTask = tasks.named('jar', Jar) {
 
 def standaloneJarTask = tasks.register('standaloneJar', Jar) {
     group = 'build'
-    description = 'Packages build/fastdfu-standalone.jar (no Mojang files embedded; auto-downloads to temp)'
-    onlyIf { !noStandalone }
-    archiveFileName = 'fastdfu-standalone.jar'
-    destinationDirectory = layout.buildDirectory
+    description = 'Packages the auto-downloading standalone jar into build/libs/ (no Mojang files embedded)'
+    archiveClassifier = 'standalone'
     from(sourceSets.main.output)
     manifest {
         attributes(baseManifestAttributes + ['FastDFU-Auto-Download': 'true'])
@@ -226,43 +108,20 @@ tasks.named('assemble') {
     dependsOn(standaloneJarTask)
 }
 
-def testSuites = [
-    'net.notenoughminecraft.fastdfu.io.IoCodecTest',
-    'net.notenoughminecraft.fastdfu.nbt.FastNbtTest',
-    'net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11Test',
-    'net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6Test',
-]
-
-def suiteTasks = testSuites.collect { fqcn ->
-    String simpleName = fqcn.substring(fqcn.lastIndexOf('.') + 1)
-    tasks.register("run${simpleName}", JavaExec) {
-        group = 'verification'
-        description = "Runs standalone test suite ${simpleName}"
-        dependsOn(jarTask, tasks.named('testClasses'), prepareVanilla)
-        javaLauncher = javaToolchains.launcherFor {
-            languageVersion = JavaLanguageVersion.of(25)
-        }
-        jvmArgs '--enable-native-access=ALL-UNNAMED'
-        mainClass = fqcn
-        classpath = files(
-            sourceSets.test.output.classesDirs,
-            sourceSets.test.output.resourcesDir,
-            jarTask.flatMap { it.archiveFile },
-            mcClasspath
-        )
-    }
-}
-
 tasks.named('test', Test) {
-    enabled = false
-    dependsOn(suiteTasks)
+    useJUnitPlatform()
+    jvmArgs '--enable-native-access=ALL-UNNAMED', '-Dlog4j2.statusLoggerLevel=OFF'
+    testLogging {
+        events 'skipped', 'failed'
+        exceptionFormat = 'short'
+    }
 }
 
 tasks.register('aotCache', JavaExec) {
     group = 'build'
     description = 'Produces Java 25 AOT cache at build/fastdfu.aot'
     def aotOut = layout.buildDirectory.file('fastdfu.aot')
-    dependsOn(jarTask, prepareVanilla)
+    dependsOn(jarTask)
     outputs.file(aotOut)
     javaLauncher = javaToolchains.launcherFor {
         languageVersion = JavaLanguageVersion.of(25)
@@ -270,16 +129,17 @@ tasks.register('aotCache', JavaExec) {
     mainClass = 'net.notenoughminecraft.fastdfu.cli.FastDfuMain'
     args '--aot-warmup'
     classpath = files(jarTask.flatMap { it.archiveFile }, mcClasspath)
+    jvmArgs '--enable-native-access=ALL-UNNAMED', '-Dlog4j2.statusLoggerLevel=OFF'
+    jvmArgumentProviders.add({
+        [
+            "-javaagent:${jarTask.get().archiveFile.get().asFile.absolutePath}",
+            "-XX:AOTCacheOutput=${aotOut.get().asFile.absolutePath}",
+        ]
+    } as CommandLineArgumentProvider)
     doFirst {
         def outFile = aotOut.get().asFile
         if (outFile.exists()) {
             outFile.delete()
         }
-        jvmArgs = [
-            '--enable-native-access=ALL-UNNAMED',
-            "-javaagent:${jarTask.get().archiveFile.get().asFile.absolutePath}",
-            '-Dlog4j2.statusLoggerLevel=OFF',
-            "-XX:AOTCacheOutput=${outFile.absolutePath}",
-        ]
     }
 }

@@ -73,23 +73,37 @@ public final class FastDfuMain {
         long wallStart = System.nanoTime();
         long epochMillis = cfg.fixedEpochMs != null ? cfg.fixedEpochMs : System.currentTimeMillis();
         Path workDir = cfg.out != null ? cfg.out : cfg.world;
+        boolean copyNeeded = !cfg.world.toAbsolutePath().normalize().equals(workDir.toAbsolutePath().normalize());
 
         // Stage copy / hardlink clone if --out differs from --world.
+        if (copyNeeded) {
+            ProgressLogger.log("Preparing world directory: " + cfg.world + " -> " + workDir);
+        }
         long copyStart = System.nanoTime();
         FastFileFixer.prepareWorkDirectory(cfg.world, workDir);
         double copyMs = (System.nanoTime() - copyStart) / 1_000_000.0;
+        if (copyNeeded) {
+            ProgressLogger.log("Prepared world directory in " + ProgressLogger.formatDuration(copyMs / 1000.0) + ".");
+        }
 
         // Lazy DFU init: pure 1.21.11 (4671) and 26.4.1 (5141) worlds in fast mode NEVER load
         // DataFixers, SharedConstants, or Log4j2!
         boolean allowFastPath = cfg.mode == ChunkPipeline.Mode.FAST;
 
         // Exact FileFixerUpper pass (with fused 1493 legacy structure collection).
+        ProgressLogger.log("Scanning level.dat and running file fixes...");
         FastFileFixer.FileFixResult fileFix = FastFileFixer.run(
                 workDir,
                 StandaloneDfu.TARGET_WORLD_VERSION,
                 cfg.deflateLevel,
                 epochMillis,
                 allowFastPath);
+        ProgressLogger.log(String.format(Locale.ROOT,
+                "File fixes done in %s (DataVersion=%d, fileFixes=%s, legacyChunks=%d).",
+                ProgressLogger.formatDuration(fileFix.durationMs() / 1000.0),
+                fileFix.initialDataVersion(),
+                fileFix.fileFixesRan(),
+                fileFix.legacyStructures().totalAffectedChunks()));
 
         // Single-threaded DFU init & prewarm ONLY when chunk DFU is expected BEFORE parallel fanout.
         // For 1.20.6 (3839), FastPath1_20_6 handles ~100% of chunks zero-DFU and any rare bailout
@@ -101,6 +115,7 @@ public final class FastDfuMain {
                 && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_21_11.FROM_VERSION
                 && fileFix.initialDataVersion() != net.notenoughminecraft.fastdfu.fastpath.FastPath1_20_6.FROM_VERSION);
         if (needsDfu) {
+            ProgressLogger.log("Initializing Mojang DFU (from DataVersion=" + fileFix.initialDataVersion() + ")...");
             StandaloneDfu.ensureInitialized();
             Set<Integer> prewarmVersions = new HashSet<>(fileFix.observedVersions());
             if (!fileFix.legacyStructures().isEmpty()) {
@@ -116,6 +131,11 @@ public final class FastDfuMain {
         }
         double initMs = StandaloneDfu.initMs();
         double prewarmMs = needsDfu ? (System.nanoTime() - prewarmStart) / 1_000_000.0 : 0.0;
+        if (needsDfu) {
+            ProgressLogger.log(String.format(Locale.ROOT,
+                    "DFU ready in %s (init=%.0f ms, prewarm=%.0f ms).",
+                    ProgressLogger.formatDuration(prewarmMs / 1000.0), initMs, prewarmMs));
+        }
 
         // Parallel multi-core chunk pipeline.
         ChunkPipeline.Options pipeOpts = new ChunkPipeline.Options(
@@ -132,7 +152,7 @@ public final class FastDfuMain {
                 epochMillis,
                 fileFix.dimensionGenerators(),
                 fileFix.legacyStructures());
-        ChunkPipeline.PipelineResult result = ChunkPipeline.run(pipeOpts);
+        ChunkPipeline.PipelineResult result = ChunkPipeline.run(pipeOpts, new ConsoleProgressListener());
 
         double totalMs = (System.nanoTime() - wallStart) / 1_000_000.0;
         long peakRssBytes = readPeakRssBytes();
@@ -140,6 +160,65 @@ public final class FastDfuMain {
 
         if (cfg.statsPath != null) {
             writeStatsJson(cfg, workDir, fileFix, result, copyMs, initMs, prewarmMs, totalMs, peakRssBytes);
+        }
+    }
+
+    private static final class ConsoleProgressListener implements ChunkPipeline.ProgressListener {
+        private final ProgressLogger.LiveLine live = new ProgressLogger.LiveLine();
+
+        @Override
+        public void onCategoryStart(ChunkPipeline.Category category, int totalFiles, long totalBytes) {
+            live.resetTimer();
+        }
+
+        @Override
+        public void onCategoryProgress(
+                ChunkPipeline.Category category,
+                int doneFiles,
+                int totalFiles,
+                long doneBytes,
+                long totalBytes,
+                long doneChunks,
+                double elapsedSec) {
+            double progress = totalBytes > 0
+                    ? Math.min(1.0, (double) doneBytes / totalBytes)
+                    : (totalFiles > 0 ? Math.min(1.0, (double) doneFiles / totalFiles) : 1.0);
+            int pct = Math.min(99, (int) (progress * 100.0));
+            String eta = totalBytes > 0
+                    ? ProgressLogger.formatEta(doneBytes, totalBytes, elapsedSec)
+                    : ProgressLogger.formatEta(doneFiles, totalFiles, elapsedSec);
+            String rate = elapsedSec > 0.05 && doneBytes > 0
+                    ? ProgressLogger.formatBytes((long) (doneBytes / elapsedSec)) + "/s"
+                    : (elapsedSec > 0.05 && doneChunks > 0
+                            ? String.format(Locale.ROOT, "%.0f ch/s", doneChunks / elapsedSec)
+                            : "--");
+            live.update(String.format(Locale.ROOT,
+                    "[%s] %d%% (%d/%d files, %s/%s, %,d chunks) | %s | ETA %s",
+                    category.folderName, pct, doneFiles, totalFiles,
+                    ProgressLogger.formatBytes(doneBytes), ProgressLogger.formatBytes(totalBytes),
+                    doneChunks, rate, eta), false);
+        }
+
+        @Override
+        public void onCategoryFinish(
+                ChunkPipeline.Category category,
+                int totalFiles,
+                long totalBytes,
+                long totalChunks,
+                double elapsedSec) {
+            String rate = elapsedSec > 0.001 && totalChunks > 0
+                    ? String.format(Locale.ROOT, " (%,.0f ch/s)", totalChunks / elapsedSec)
+                    : "";
+            live.finish(String.format(Locale.ROOT,
+                    "[%s] 100%% (%d/%d files, %s, %,d chunks) in %s%s",
+                    category.folderName, totalFiles, totalFiles,
+                    ProgressLogger.formatBytes(totalBytes), totalChunks,
+                    ProgressLogger.formatDuration(elapsedSec), rate));
+        }
+
+        @Override
+        public void onWarning(String message) {
+            live.logMessage(message);
         }
     }
 
@@ -425,7 +504,7 @@ public final class FastDfuMain {
 
     private static void printUsage() {
         System.out.printf(Locale.ROOT, """
-                Usage: java -jar fastdfu-standalone.jar --world <dir> [options]
+                Usage: java -jar fastdfu-0.1.0-standalone.jar --world <dir> [options]
 
                 Options:
                   --world <dir>                Source world directory

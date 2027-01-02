@@ -16,15 +16,13 @@
 ./gradlew build
 ```
 
-（也可以用 `python scripts/build.py` 或 `bash scripts/build.sh` 调用同一套 Gradle 构建。）
-
 2. 升级存档（输出到新文件夹，不会改动原存档）：
 
 ```bash
-java -jar build/fastdfu-standalone.jar --world 原存档路径 --out 新存档路径
+java -jar build/libs/fastdfu-0.1.0-standalone.jar --world 原存档路径 --out 新存档路径
 ```
 
-`fastdfu-standalone.jar` 首次运行会自动把官方 `26.4.1` `server.jar` 下载并解压到系统临时目录（`temp`），校验完成后自动删掉原始 `server.jar` 再处理存档。
+`fastdfu-0.1.0-standalone.jar` 首次运行会自动把官方 `26.4.1` `server.jar` 下载并解压到系统临时目录（`temp`），校验完成后自动删掉原始 `server.jar` 再处理存档，并输出下载、解压与升级进度及 ETA。
 
 ## 说明
 

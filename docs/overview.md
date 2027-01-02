@@ -46,14 +46,14 @@
 
 - Windows / Linux / macOS（使用 Gradle Wrapper `9.9.4` 跨平台构建；基准测试环境为 Ubuntu 24.04 x86_64）
 - OpenJDK 25（编译/运行 FastDFU 及 `26.4.1`）；OpenJDK 21（仅用于生成 `1.12.2`–`1.21.11` 原版测试存档）
-- Python 3（可选，仅 `scripts/build.py` 包装入口及验证/边缘样本脚本需要，标准库零依赖）
+- Python 3（仅验证、边缘样本脚本需要，标准库零依赖）
 - `libdeflate`（可选，如 Ubuntu 包 `libdeflate-dev` / `libdeflate0`；不可用时自动回退至 JDK `Deflater`/`Inflater`）
 
 ## 构建与使用
 
 ### 1. 使用 Gradle 构建可执行 JAR
 
-项目使用 Gradle Wrapper `9.9.4`（Java 25 toolchain），构建时会自动按需下载并 SHA-1 校验 MC `26.4.1` `server.jar` 到 `.local/mc/26.4.1/`（离线环境可加 `--offline` 或 `-PfetchVanilla=false`）。
+项目使用标准 Gradle 9.9.4 结构（Java 25 toolchain、`gradle/libs.versions.toml` 版本目录、`buildSrc/` 内的 `PrepareVanillaTask`），构建时会自动按需下载并 SHA-1 校验 MC `26.4.1` `server.jar` 到 `.local/mc/26.4.1/`（离线环境可加 `--offline`）。
 
 ```bash
 # Windows
@@ -61,56 +61,53 @@
 
 # Linux / macOS
 ./gradlew build aotCache
-
-# 兼容入口（转发到 gradlew / gradlew.bat）
-python scripts/build.py --test --aot
-bash scripts/build.sh --test --aot
 ```
 
 常用 Gradle 任务与属性：
 
-- `./gradlew assemble`：编译并打包 `build/fastdfu.jar` 与 `build/fastdfu-standalone.jar`（不跑单测）
-- `./gradlew test`：编译并运行全部 4 个 Java 独立单测套件（`IoCodecTest`、`FastNbtTest`、`FastPath1_21_11Test`、`FastPath1_20_6Test`）
+- `./gradlew jar`：编译并打包轻量 `build/libs/fastdfu-0.1.0.jar`
+- `./gradlew standaloneJar`：编译并打包自动下载版 `build/libs/fastdfu-0.1.0-standalone.jar`
+- `./gradlew assemble`：执行 `jar` 与 `standaloneJar`（不跑单测）
+- `./gradlew test`：使用 JUnit 5（`useJUnitPlatform()`）编译并运行全部测试套件（含 `IoCodecTest`、`FastNbtTest`、`FastPath1_21_11Test`、`FastPath1_20_6Test`、`ProgressLoggerTest`）
 - `./gradlew build`：`assemble` + `test`
 - `./gradlew aotCache`：生成 Java 25 AOT 缓存 `build/fastdfu.aot`
 - `./gradlew prepareVanilla`：单独下载并解压 `.local/mc/26.4.1/unpacked`
-- `-PnoStandalone=true`：跳过 `build/fastdfu-standalone.jar`
 - `-PmcDir=<dir>` / `-PmcUnpacked=<dir>`：覆盖默认 `.local/mc` 路径
-- `-PfetchVanilla=false` 或 `--offline`：禁止自动下载官方 `server.jar`
+- `--offline`：禁止自动下载官方 `server.jar`
 
 构建完成后会生成两个轻量可执行 jar（均不包含任何 Mojang 官方文件，且被 `.gitignore` 忽略）：
 
-- `build/fastdfu-standalone.jar`（带 `FastDFU-Auto-Download: true` manifest）：可复制到任意目录直接运行。若本地未发现 `.local/mc/26.4.1/` 且系统临时目录也没有缓存，首次启动会自动从 Mojang 官方清单下载 `26.4.1` `server.jar` 到系统临时目录（`java.io.tmpdir`），校验 SHA-1 并解压所需 jar 后立即删除原始 `server.jar`，再执行存档升级（不会启动原版服务端进程）。
-- `build/fastdfu.jar`：纯本地模式可执行 jar；自动寻找 `.local/mc/26.4.1/`（或通过 `FASTDFU_MC_UNPACKED` / `-Dfastdfu.mcUnpacked` 指定，若存在本地 `server.jar` 会解压到系统临时目录），不主动联网下载；同时兼容 `-javaagent`、`-cp` 与 `-XX:AOTCache`。
+- `build/libs/fastdfu-0.1.0-standalone.jar`（带 `FastDFU-Auto-Download: true` manifest）：可复制到任意目录直接运行。若本地未发现 `.local/mc/26.4.1/` 且系统临时目录也没有缓存，首次启动会自动从 Mojang 官方清单下载 `26.4.1` `server.jar` 到系统临时目录（`java.io.tmpdir`），校验 SHA-1 并解压所需 jar 后立即删除原始 `server.jar`，再执行存档升级（不会启动原版服务端进程），全程输出进度、速率与预计剩余时间（ETA）。
+- `build/libs/fastdfu-0.1.0.jar`：纯本地模式可执行 jar；自动寻找 `.local/mc/26.4.1/`（或通过 `FASTDFU_MC_UNPACKED` / `-Dfastdfu.mcUnpacked` 指定，若存在本地 `server.jar` 会解压到系统临时目录），不主动联网下载；同时兼容 `-javaagent`、`-cp` 与 `-XX:AOTCache`。
 
 ### 2. 直接启动 JAR
 
 ```bash
 # 单文件直接启动（任意平台、任意目录，缺失官方 jar 时自动下载到 temp）
-java -jar build/fastdfu-standalone.jar \
+java -jar build/libs/fastdfu-0.1.0-standalone.jar \
   --world /path/to/input_world \
   --out /path/to/output_world \
   --threads 4 \
   --deflate-level 4
 
 # 轻量 jar 启动（仅使用本地 .local/mc/26.4.1/，不联网）
-java -jar build/fastdfu.jar --world /path/to/input_world --out /path/to/output_world
+java -jar build/libs/fastdfu-0.1.0.jar --world /path/to/input_world --out /path/to/output_world
 ```
 
 直接启动的 manifest 已包含 `Enable-Native-Access: ALL-UNNAMED`，且启动器会自动在隔离类加载器中应用 `DfuPatchAgent` 字节码优化并关闭 `Log4j2` 状态日志，无需附加额外 JVM 参数。若不传参数或传 `--help` 会打印完整 CLI 参数列表；如需覆盖临时缓存目录或关闭自动下载，可使用 `-Dfastdfu.cacheDir=<dir>`（或 `FASTDFU_CACHE_DIR`）与 `-Dfastdfu.autoDownload=false`（或 `FASTDFU_AUTO_DOWNLOAD=false`）。
 
 ### 3. 高级模式（`-javaagent` + `-XX:AOTCache`）
 
-追求极限冷启动速度（用于基准测试）时，可继续使用轻量 `build/fastdfu.jar` 配合 AOT 缓存：
+追求极限冷启动速度（用于基准测试）时，可继续使用轻量 `build/libs/fastdfu-0.1.0.jar` 配合 AOT 缓存：
 
 ```bash
 # Linux / macOS
 MC_CP=".local/mc/26.4.1/unpacked/META-INF/versions/26.4.1/server-26.4.1.jar:$(find .local/mc/26.4.1/unpacked/META-INF/libraries -name '*.jar' | paste -sd: -)"
 java --enable-native-access=ALL-UNNAMED \
   -Dlog4j2.statusLoggerLevel=OFF \
-  -javaagent:build/fastdfu.jar \
+  -javaagent:build/libs/fastdfu-0.1.0.jar \
   -XX:AOTCache=build/fastdfu.aot \
-  -cp "build/fastdfu.jar:$MC_CP" \
+  -cp "build/libs/fastdfu-0.1.0.jar:$MC_CP" \
   net.notenoughminecraft.fastdfu.cli.FastDfuMain \
   --world /path/to/input_world \
   --out /path/to/output_world \
@@ -141,8 +138,6 @@ bash scripts/run_e2e_suite.sh --boot-check
 ## 脚本说明
 
 - `gradlew` / `gradlew.bat`：Gradle Wrapper `9.9.4` 入口（主构建方式）
-- `scripts/build.py`：`gradlew` / `gradlew.bat` 的跨平台 Python 包装脚本
-- `scripts/build.sh`：`scripts/build.py` 的 shell 入口包装脚本
 - `scripts/fetch-vanilla.sh`：拉取并校验多版本官方服务端 jar 到 `.local/mc/`
 - `scripts/gen_vanilla_worlds.sh`：用真实原版服务端生成 `1.12.2`–`26.4.1`（及 `1.21.11-large`）确定性测试存档
 - `scripts/gen_edge_cases.py`：生成 10 类边缘样本存档（全编码、`.mcc` 超大区块、混合 `DataVersion`、POI 缺失版本、稀疏/损坏头、NBT 边界、`FileFixerUpper` 压力、清缓存、自定义维度）

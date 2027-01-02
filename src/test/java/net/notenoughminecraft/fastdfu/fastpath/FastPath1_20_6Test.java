@@ -1,5 +1,9 @@
 package net.notenoughminecraft.fastdfu.fastpath;
 
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
 import com.mojang.datafixers.DSL;
 import com.mojang.datafixers.DataFixer;
 import com.mojang.serialization.Dynamic;
@@ -30,40 +34,22 @@ import net.notenoughminecraft.fastdfu.nbt.FastStringTag;
 import net.notenoughminecraft.fastdfu.nbt.FastTag;
 
 /**
- * Exhaustive parity, bailout-safety, and microbenchmark test suite comparing
+ * JUnit 5 parity, bailout-safety, and microbenchmark test suite comparing
  * {@link FastPath1_20_6} (chained into {@link FastPath1_21_11}) bit-for-bit against vanilla
  * {@link DataFixers#getDataFixer()} from {@code 3839 -> 5141}.
  */
-public final class FastPath1_20_6Test {
-    private static int passed = 0;
-    private static int failed = 0;
+class FastPath1_20_6Test {
     private static DataFixer fixer;
 
-    public static void main(String[] args) throws Exception {
+    @BeforeAll
+    static void initDfu() {
         StandaloneDfu.ensureInitialized();
         fixer = DataFixers.getDataFixer();
-
-        testZeroMojangDependency();
-        testAttributesAndModifiers();
-        testFoodLockModelAndTooltip();
-        testVariantComponentsAndPainting();
-        testEntitiesDropChancesSaddleEquipment();
-        testBoatsPotionsSalmonInlinePosAndMisc();
-        testBlockEntitiesAndLocksAndJigsaw();
-        testTextComponentsAndHoverClickEvents();
-        testLightHeightmapsAndChainRename();
-        testEntityChunks();
-        testBailoutsLeaveInputUnmutated();
-        testRealSeedWorldAndBenchmark();
-
-        System.out.printf("%nFastPath1_20_6Test: %d passed, %d failed%n", passed, failed);
-        if (failed > 0) {
-            System.exit(1);
-        }
     }
 
-    private static void testZeroMojangDependency() throws IOException {
-        FastPathTestSupport.assertClassHasNoMojangDeps(FastPath1_20_6.class, FastPath1_20_6Test::assertTrue);
+    @Test
+    void testZeroMojangDependency() throws IOException {
+        FastPathTestSupport.assertClassHasNoMojangDeps(FastPath1_20_6.class);
         assertTrue("canHandleChunk(3839)", FastPath1_20_6.canHandleChunk(3839));
         assertTrue("!canHandleChunk(3838)", !FastPath1_20_6.canHandleChunk(3838));
         assertTrue("!canHandleChunk(4671)", !FastPath1_20_6.canHandleChunk(4671));
@@ -71,7 +57,8 @@ public final class FastPath1_20_6Test {
         assertTrue("!canHandleEntityChunk(3700)", !FastPath1_20_6.canHandleEntityChunk(3700));
     }
 
-    private static void testAttributesAndModifiers() {
+    @Test
+    void testAttributesAndModifiers() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastCompoundTag zombie = entity("minecraft:zombie");
         FastCompoundTag a1 = new FastCompoundTag();
@@ -136,7 +123,8 @@ public final class FastPath1_20_6Test {
         checkChunk("attributes 39450+40550+41870+43070", c, "minecraft:overworld", false);
     }
 
-    private static void testFoodLockModelAndTooltip() {
+    @Test
+    void testFoodLockModelAndTooltip() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag items = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -238,7 +226,8 @@ public final class FastPath1_20_6Test {
         checkChunk("food/lock/model/tooltip/46490", c, "minecraft:overworld", false);
     }
 
-    private static void testVariantComponentsAndPainting() {
+    @Test
+    void testVariantComponentsAndPainting() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag items = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -291,7 +280,8 @@ public final class FastPath1_20_6Test {
         checkChunk("42990 variants and painting", c, "minecraft:overworld", false);
     }
 
-    private static void testEntitiesDropChancesSaddleEquipment() {
+    @Test
+    void testEntitiesDropChancesSaddleEquipment() {
         FastCompoundTag c = baseChunk("minecraft:full");
 
         // Zombie with ArmorDropChances (mix of 0.085f and custom), HandDropChances, body_armor_drop_chance, ArmorItems, HandItems, body_armor_item.
@@ -331,7 +321,8 @@ public final class FastPath1_20_6Test {
         checkChunk("42930+43000+43010+43030", c, "minecraft:overworld", false);
     }
 
-    private static void testBoatsPotionsSalmonInlinePosAndMisc() {
+    @Test
+    void testBoatsPotionsSalmonInlinePosAndMisc() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag ents = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -414,7 +405,8 @@ public final class FastPath1_20_6Test {
         checkChunk("boats/potions/salmon/inlinePos/misc", c, "minecraft:overworld", false);
     }
 
-    private static void testBlockEntitiesAndLocksAndJigsaw() {
+    @Test
+    void testBlockEntitiesAndLocksAndJigsaw() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag bes = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -478,7 +470,8 @@ public final class FastPath1_20_6Test {
         checkChunk("BEs jukebox/furnace/locks/jigsaw/piston", c, "minecraft:overworld", false);
     }
 
-    private static void testTextComponentsAndHoverClickEvents() {
+    @Test
+    void testTextComponentsAndHoverClickEvents() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastCompoundTag sign = be("minecraft:sign");
         FastCompoundTag front = new FastCompoundTag();
@@ -569,7 +562,8 @@ public final class FastPath1_20_6Test {
         checkBailout("compound TEXT_COMPONENT at 3839", compoundText);
     }
 
-    private static void testLightHeightmapsAndChainRename() {
+    @Test
+    void testLightHeightmapsAndChainRename() {
         FastCompoundTag c = baseChunk("minecraft:full");
         c.putBoolean("isLightOn", true);
         FastListTag secs = new FastListTag(FastTag.TAG_COMPOUND);
@@ -602,7 +596,8 @@ public final class FastPath1_20_6Test {
         checkChunk("45370 light delete eraseCache=true", c, "minecraft:overworld", true);
     }
 
-    private static void testEntityChunks() {
+    @Test
+    void testEntityChunks() {
         FastCompoundTag ec = new FastCompoundTag();
         ec.putInt("DataVersion", 3839);
         FastCompoundTag pig = entity("minecraft:pig");
@@ -617,7 +612,8 @@ public final class FastPath1_20_6Test {
         checkEntityChunk("entity chunk empty", empty);
     }
 
-    private static void testBailoutsLeaveInputUnmutated() {
+    @Test
+    void testBailoutsLeaveInputUnmutated() {
         // 1. trial_spawner with both normal_config and ominous_config.
         FastCompoundTag c1 = baseChunk("minecraft:full");
         FastCompoundTag ts = be("minecraft:trial_spawner");
@@ -709,12 +705,10 @@ public final class FastPath1_20_6Test {
         checkChunk("food.using_converts_to upgraded exactly once", c9, "minecraft:overworld", false);
     }
 
-    private static void testRealSeedWorldAndBenchmark() throws Exception {
+    @Test
+    void testRealSeedWorldAndBenchmark() throws Exception {
         Path worldDir = Path.of(".local/runs/seed-worlds/1.20.6");
-        if (!Files.isDirectory(worldDir)) {
-            System.out.println("SKIP real 1.20.6 seed world test: not found");
-            return;
-        }
+        Assumptions.assumeTrue(Files.isDirectory(worldDir), "real 1.20.6 seed world not found: " + worldDir);
         String[][] dims = {
                 {"minecraft:overworld", ""},
                 {"minecraft:the_nether", "DIM-1"},
@@ -943,26 +937,15 @@ public final class FastPath1_20_6Test {
     }
 
     private static void assertExact(String label, FastTag actual, FastTag expected) {
-        if (actual.exactEquals(expected)) {
-            passed++;
-        } else {
-            failed++;
-            System.err.println("FAIL [" + label + "]");
-            printFirstDiff("root", actual, expected);
-        }
+        FastPathTestSupport.assertExact(label, actual, expected);
     }
 
     private static void assertTrue(String label, boolean cond) {
-        if (cond) {
-            passed++;
-        } else {
-            failed++;
-            System.err.println("FAIL [" + label + "]");
-        }
+        org.junit.jupiter.api.Assertions.assertTrue(cond, label);
     }
 
     private static void printFirstDiff(String path, FastTag a, FastTag b) {
-        FastPathTestSupport.printFirstDiff(path, a, b);
+        System.err.println(FastPathTestSupport.firstDiff(path, a, b));
     }
 
     private static FastCompoundTag baseChunk(String status) {

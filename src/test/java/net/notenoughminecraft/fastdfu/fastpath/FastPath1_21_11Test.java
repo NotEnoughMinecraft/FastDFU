@@ -1,5 +1,9 @@
 package net.notenoughminecraft.fastdfu.fastpath;
 
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
 import com.mojang.datafixers.DSL;
 import com.mojang.datafixers.DataFixer;
 import com.mojang.datafixers.schemas.Schema;
@@ -33,45 +37,26 @@ import net.notenoughminecraft.fastdfu.nbt.FastStringTag;
 import net.notenoughminecraft.fastdfu.nbt.FastTag;
 
 /**
- * Exhaustive parity and microbenchmark test suite comparing {@link FastPath1_21_11} bit-for-bit
+ * JUnit 5 parity and microbenchmark test suite comparing {@link FastPath1_21_11} bit-for-bit
  * against vanilla {@link DataFixers#getDataFixer()} via {@link FastTag#exactEquals(FastTag)}.
  */
-public final class FastPath1_21_11Test {
-    private static int passed = 0;
-    private static int failed = 0;
+class FastPath1_21_11Test {
     private static DataFixer fixer;
 
-    public static void main(String[] args) throws Exception {
+    @BeforeAll
+    static void initDfu() {
         StandaloneDfu.ensureInitialized();
         fixer = DataFixers.getDataFixer();
-
-        testZeroMojangDependency();
-        testChunkStatusAndBlendingMatrix();
-        testHeightmapsAndEraseCache();
-        testFluidTicks();
-        testBlockStatePathsAndAllEntities();
-        testAllBlockEntities();
-        testItemsAndDataComponents();
-        testDeepNestingAndTextComponents();
-        testEntityChunks();
-        testLevelsAndPlayers();
-        testEdgeCases();
-        testV5123SchemaAudit();
-        testRealSeedWorldAndBenchmark();
-
-        System.out.printf("%nFastPath1_21_11Test: %d passed, %d failed%n", passed, failed);
-        if (failed > 0) {
-            System.exit(1);
-        }
     }
 
     // -------------------------------------------------------------------------
     // 1. Isolation check: FastPath1_21_11 must never reference net.minecraft/com.mojang
     // -------------------------------------------------------------------------
 
-    private static void testZeroMojangDependency() throws java.io.IOException {
-        FastPathTestSupport.assertClassHasNoMojangDeps(FastPath1_21_11.class, FastPath1_21_11Test::assertTrue);
-        FastPathTestSupport.assertClassHasNoMojangDeps(FastPathCommon.class, FastPath1_21_11Test::assertTrue);
+    @Test
+    void testZeroMojangDependency() throws java.io.IOException {
+        FastPathTestSupport.assertClassHasNoMojangDeps(FastPath1_21_11.class);
+        FastPathTestSupport.assertClassHasNoMojangDeps(FastPathCommon.class);
         assertTrue("canHandleChunk(4671)", FastPath1_21_11.canHandleChunk(4671));
         assertTrue("!canHandleChunk(4670)", !FastPath1_21_11.canHandleChunk(4670));
         assertTrue("!canHandleChunk(4672)", !FastPath1_21_11.canHandleChunk(4672));
@@ -89,7 +74,8 @@ public final class FastPath1_21_11Test {
     // 2. Chunk status (50130), noise_biomes (51160), blending_data (50090, 51220)
     // -------------------------------------------------------------------------
 
-    private static void testChunkStatusAndBlendingMatrix() {
+    @Test
+    void testChunkStatusAndBlendingMatrix() {
         String[] dims = {"minecraft:overworld", "minecraft:the_nether", "minecraft:the_end", "custom:dim", null};
         String[] statuses = {
                 null, "empty", "minecraft:empty", "minecraft:structure_starts", "minecraft:structure_references",
@@ -157,7 +143,8 @@ public final class FastPath1_21_11Test {
         checkChunk("dual Status+status", dualStatus, "minecraft:overworld", false);
     }
 
-    private static void testHeightmapsAndEraseCache() {
+    @Test
+    void testHeightmapsAndEraseCache() {
         FastCompoundTag c1 = baseChunk("minecraft:full");
         c1.put("sections", sampleSections());
         c1.put("Heightmaps", sampleHeightmaps());
@@ -195,7 +182,8 @@ public final class FastPath1_21_11Test {
         checkChunk("50060 overwrite existing id/properties", c3, "minecraft:overworld", false);
     }
 
-    private static void testFluidTicks() {
+    @Test
+    void testFluidTicks() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag ft = new FastListTag(FastTag.TAG_COMPOUND);
         ft.add(tick("minecraft:flowing_water"));
@@ -230,7 +218,8 @@ public final class FastPath1_21_11Test {
     // 3. Exhaustive entity paths (all 14 BLOCK_STATE + ITEM_STACK + PARTICLE + TEXT)
     // -------------------------------------------------------------------------
 
-    private static void testBlockStatePathsAndAllEntities() {
+    @Test
+    void testBlockStatePathsAndAllEntities() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag entities = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -386,7 +375,8 @@ public final class FastPath1_21_11Test {
     // 4. Exhaustive block entity paths (47690, 48850, 49961, 50020, 50060, V5123)
     // -------------------------------------------------------------------------
 
-    private static void testAllBlockEntities() {
+    @Test
+    void testAllBlockEntities() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag bes = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -562,7 +552,8 @@ public final class FastPath1_21_11Test {
     // 5. Items & Data Components (48850, 48880, 49960, 50070, 50080, 50120, 50140, 50160, 51250)
     // -------------------------------------------------------------------------
 
-    private static void testItemsAndDataComponents() {
+    @Test
+    void testItemsAndDataComponents() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastListTag items = new FastListTag(FastTag.TAG_COMPOUND);
 
@@ -696,7 +687,8 @@ public final class FastPath1_21_11Test {
                         && outComps.getCompound("minecraft:attack_animation") != outComps.getCompound("minecraft:interact_animation"));
     }
 
-    private static void testDeepNestingAndTextComponents() {
+    @Test
+    void testDeepNestingAndTextComponents() {
         FastCompoundTag c = baseChunk("minecraft:full");
         FastCompoundTag comps = new FastCompoundTag();
         comps.put("minecraft:sulfur_cube_content", item("minecraft:ocean_explorer_map"));
@@ -771,7 +763,8 @@ public final class FastPath1_21_11Test {
         checkChunk("deep nesting & text components", c, "minecraft:overworld", false);
     }
 
-    private static void testEntityChunks() {
+    @Test
+    void testEntityChunks() {
         FastCompoundTag ec = new FastCompoundTag();
         ec.putInt("DataVersion", 4671);
         FastListTag list = new FastListTag(FastTag.TAG_COMPOUND);
@@ -791,7 +784,8 @@ public final class FastPath1_21_11Test {
         checkEntityChunk("entity chunk empty", empty);
     }
 
-    private static void testLevelsAndPlayers() {
+    @Test
+    void testLevelsAndPlayers() {
         // Test all 4 difficulty codes + absent + out-of-range, IsRespawning true/false, ScheduledEvents empty/non-empty, Player!
         for (int diff : new int[]{-1, 0, 1, 2, 3, 9}) {
             FastCompoundTag lvl = new FastCompoundTag();
@@ -891,7 +885,8 @@ public final class FastPath1_21_11Test {
         }
     }
 
-    private static void testEdgeCases() {
+    @Test
+    void testEdgeCases() {
         // Empty chunk (no sections, no entities, no block_entities, no Status).
         FastCompoundTag minimal = new FastCompoundTag();
         minimal.putInt("DataVersion", 4671);
@@ -927,7 +922,8 @@ public final class FastPath1_21_11Test {
     // 6. Live V5123 schema audit (proves zero missed fields in ENTITY / BLOCK_ENTITY / DATA_COMPONENTS)
     // -------------------------------------------------------------------------
 
-    private static void testV5123SchemaAudit() {
+    @Test
+    void testV5123SchemaAudit() {
         Schema v5123 = fixer.getSchema(51230); // DataFixUtils.makeKey(5123)
         Type<?> entityType = v5123.getType(References.ENTITY);
         Type<?> beType = v5123.getType(References.BLOCK_ENTITY);
@@ -1018,12 +1014,10 @@ public final class FastPath1_21_11Test {
     // 7. Real seed world 1.21.11 parity + microbenchmark
     // -------------------------------------------------------------------------
 
-    private static void testRealSeedWorldAndBenchmark() throws Exception {
+    @Test
+    void testRealSeedWorldAndBenchmark() throws Exception {
         Path worldDir = Path.of(".local/runs/seed-worlds/1.21.11");
-        if (!Files.isDirectory(worldDir)) {
-            System.out.println("SKIP real seed world test: " + worldDir + " not found");
-            return;
-        }
+        Assumptions.assumeTrue(Files.isDirectory(worldDir), "real seed world not found: " + worldDir);
 
         // level.dat
         CompoundTag levelRoot = NbtIo.readCompressed(worldDir.resolve("level.dat"), NbtAccounter.unlimitedHeap());
@@ -1260,26 +1254,15 @@ public final class FastPath1_21_11Test {
     }
 
     private static void assertExact(String label, FastTag actual, FastTag expected) {
-        if (actual.exactEquals(expected)) {
-            passed++;
-        } else {
-            failed++;
-            System.err.println("FAIL [" + label + "]");
-            printFirstDiff("root", actual, expected);
-        }
+        FastPathTestSupport.assertExact(label, actual, expected);
     }
 
     private static void assertTrue(String label, boolean cond) {
-        if (cond) {
-            passed++;
-        } else {
-            failed++;
-            System.err.println("FAIL [" + label + "]");
-        }
+        org.junit.jupiter.api.Assertions.assertTrue(cond, label);
     }
 
     private static void printFirstDiff(String path, FastTag a, FastTag b) {
-        FastPathTestSupport.printFirstDiff(path, a, b);
+        System.err.println(FastPathTestSupport.firstDiff(path, a, b));
     }
 
     private static FastCompoundTag baseChunk(String status) {

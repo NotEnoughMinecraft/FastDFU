@@ -1,25 +1,13 @@
 package net.notenoughminecraft.fastdfu.nbt;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import com.mojang.datafixers.util.Pair;
 import com.mojang.serialization.DataResult;
 import com.mojang.serialization.Dynamic;
 import com.mojang.serialization.MapLike;
-import net.minecraft.nbt.ByteArrayTag;
-import net.minecraft.nbt.ByteTag;
-import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.DoubleTag;
-import net.minecraft.nbt.EndTag;
-import net.minecraft.nbt.FloatTag;
-import net.minecraft.nbt.IntArrayTag;
-import net.minecraft.nbt.IntTag;
-import net.minecraft.nbt.ListTag;
-import net.minecraft.nbt.LongArrayTag;
-import net.minecraft.nbt.NbtAccounter;
-import net.minecraft.nbt.NbtIo;
-import net.minecraft.nbt.NbtOps;
-import net.minecraft.nbt.StringTag;
-import net.minecraft.nbt.Tag;
-
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
@@ -35,55 +23,35 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
+import net.minecraft.nbt.ByteArrayTag;
+import net.minecraft.nbt.ByteTag;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.DoubleTag;
+import net.minecraft.nbt.FloatTag;
+import net.minecraft.nbt.IntTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtAccounter;
+import net.minecraft.nbt.NbtIo;
+import net.minecraft.nbt.NbtOps;
+import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
+import org.junit.jupiter.api.Test;
 
 /**
- * Standalone main()-based test suite verifying bit-exact parity of FastNBT, FastNbtIo,
+ * JUnit 5 test suite verifying bit-exact parity of FastNBT, FastNbtIo,
  * FastNbtBridge, RawDataVersionPatcher, and FastNbtOps against Minecraft 26.4.1 vanilla NBT.
  */
-public final class FastNbtTest {
-    private static int passed = 0;
-
-    private FastNbtTest() {}
-
-    public static void main(String[] args) throws Exception {
-        testAll12TagsRoundTripAndVanillaParity();
-        testFloatDoubleBitExactness();
-        testModifiedUtf8AndCesu8();
-        testLongStringFallback();
-        testEmptyCompoundAndEmptyLists();
-        testHeterogeneousLists();
-        testCompoundPromotionAndMutations();
-        testZeroCopySlicesCopyOnMutate();
-        testDepthAndQuotaLimits();
-        testMalformedInputs();
-        testNonEmptyRootNameSkipped();
-        testRawDataVersionPatcher();
-        testFastNbtOpsParity();
-        testKeyCacheTakeOwnershipAndScratchTrim();
-        testStagedDuplicatesAndHoistedLists();
-        System.out.println("PASS: all " + passed + " FastNbtTest assertions succeeded.");
-    }
-
+class FastNbtTest {
     private static void check(boolean cond, String msg) {
-        if (!cond) {
-            throw new AssertionError("FAILED: " + msg);
-        }
-        passed++;
+        assertTrue(cond, msg);
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {
-        if (!java.util.Objects.equals(expected, actual)) {
-            throw new AssertionError("FAILED: " + msg + " | expected=" + expected + " actual=" + actual);
-        }
-        passed++;
+        assertEquals(expected, actual, msg);
     }
 
     private static void checkBytesEq(byte[] expected, byte[] actual, String msg) {
-        if (!Arrays.equals(expected, actual)) {
-            throw new AssertionError("FAILED: " + msg + " | len expected=" + expected.length
-                    + " actual=" + actual.length);
-        }
-        passed++;
+        assertArrayEquals(expected, actual, msg);
     }
 
     private static byte[] vanillaWrite(CompoundTag tag) throws IOException {
@@ -100,7 +68,8 @@ public final class FastNbtTest {
         }
     }
 
-    private static void testAll12TagsRoundTripAndVanillaParity() throws IOException {
+    @Test
+    void testAll12TagsRoundTripAndVanillaParity() throws IOException {
         FastCompoundTag root = new FastCompoundTag();
         root.putInt("DataVersion", 5141);
         root.putByte("b_min", Byte.MIN_VALUE);
@@ -161,7 +130,8 @@ public final class FastNbtTest {
         check(la.isSliced(), "FastLongArrayTag.get() does not materialize array");
     }
 
-    private static void testFloatDoubleBitExactness() throws IOException {
+    @Test
+    void testFloatDoubleBitExactness() throws IOException {
         int posZeroF = Float.floatToRawIntBits(0.0f);
         int negZeroF = Float.floatToRawIntBits(-0.0f);
         int nan1F = 0x7FC01234;
@@ -249,7 +219,8 @@ public final class FastNbtTest {
         }
     }
 
-    private static void testModifiedUtf8AndCesu8() throws IOException {
+    @Test
+    void testModifiedUtf8AndCesu8() throws IOException {
         String[] samples = {
                 "",
                 "ascii_only_123",
@@ -303,7 +274,8 @@ public final class FastNbtTest {
         check(!nonCanonical.exactEquals(canonical), "exactEquals still distinguishes raw 0x00 vs 0xC0 0x80");
     }
 
-    private static void testLongStringFallback() throws IOException {
+    @Test
+    void testLongStringFallback() throws IOException {
         String over65535Ascii = "a".repeat(65536);
         String over65535Multibyte = "\u4E2D".repeat(21846); // 65538 MUTF-8 bytes
         String over65535Nulls = "\u0000".repeat(32768); // 65536 MUTF-8 bytes
@@ -323,7 +295,8 @@ public final class FastNbtTest {
         }
     }
 
-    private static void testEmptyCompoundAndEmptyLists() throws IOException {
+    @Test
+    void testEmptyCompoundAndEmptyLists() throws IOException {
         FastCompoundTag empty = new FastCompoundTag();
         byte[] emptyBytes = FastNbtIo.write(empty);
         checkBytesEq(vanillaWrite(new CompoundTag()), emptyBytes, "empty compound wire bytes");
@@ -347,7 +320,8 @@ public final class FastNbtTest {
         }
     }
 
-    private static void testHeterogeneousLists() throws IOException {
+    @Test
+    void testHeterogeneousLists() throws IOException {
         // Mixed types + wrapper-shaped compound {"": "wrapped"} + normal compound {"a": 1}.
         FastListTag mixed = new FastListTag();
         mixed.add(FastIntTag.valueOf(7));
@@ -399,7 +373,8 @@ public final class FastNbtTest {
         check(compRoot.exactEquals(FastNbtBridge.fromVanilla(vcBack)), "compound list matches vanilla NbtIo.read");
     }
 
-    private static void testCompoundPromotionAndMutations() throws IOException {
+    @Test
+    void testCompoundPromotionAndMutations() throws IOException {
         FastCompoundTag c = new FastCompoundTag();
         for (int i = 0; i < 16; i++) {
             c.putInt("k" + i, i);
@@ -447,7 +422,8 @@ public final class FastNbtTest {
         checkEq(3, small.getInt("c", -1), "remaining key c");
     }
 
-    private static void testZeroCopySlicesCopyOnMutate() throws IOException {
+    @Test
+    void testZeroCopySlicesCopyOnMutate() throws IOException {
         FastCompoundTag src = new FastCompoundTag();
         src.put("ba", FastByteArrayTag.of(new byte[]{1, 2, 3, 4}));
         src.put("ia", FastIntArrayTag.of(new int[]{10, 20, 30}));
@@ -466,7 +442,8 @@ public final class FastNbtTest {
         checkEq(9999L, read.getLongArray("la").get(1), "mutated long visible");
     }
 
-    private static void testDepthAndQuotaLimits() throws IOException {
+    @Test
+    void testDepthAndQuotaLimits() throws IOException {
         // Depth 512 exactly must succeed; 513 must throw.
         byte[] ok512 = buildNestedCompounds(512);
         FastCompoundTag okTag = FastNbtIo.read(ok512, 0, ok512.length);
@@ -508,7 +485,8 @@ public final class FastNbtTest {
         return buf.toByteArray();
     }
 
-    private static void testMalformedInputs() {
+    @Test
+    void testMalformedInputs() {
         // List with elementType = 0 and count > 0 must throw IOException.
         byte[] badList = {
                 FastTag.TAG_COMPOUND, 0, 0,
@@ -565,7 +543,8 @@ public final class FastNbtTest {
         check(threwRoot, "non-compound root throws IOException");
     }
 
-    private static void testNonEmptyRootNameSkipped() throws IOException {
+    @Test
+    void testNonEmptyRootNameSkipped() throws IOException {
         byte[] raw = {
                 FastTag.TAG_COMPOUND, 0, 4, 'r', 'o', 'o', 't',
                 FastTag.TAG_INT, 0, 11, 'D', 'a', 't', 'a', 'V', 'e', 'r', 's', 'i', 'o', 'n',
@@ -578,7 +557,8 @@ public final class FastNbtTest {
                 "RawDataVersionPatcher skips non-empty root name");
     }
 
-    private static void testRawDataVersionPatcher() throws IOException {
+    @Test
+    void testRawDataVersionPatcher() throws IOException {
         // 1. Nested DataVersion inside sub-compound MUST be ignored when top-level absent.
         FastCompoundTag nestedOnly = new FastCompoundTag();
         FastCompoundTag sub = new FastCompoundTag();
@@ -656,7 +636,8 @@ public final class FastNbtTest {
         checkBytesEq(truncSnap, truncated, "truncated buffer completely unmutated");
     }
 
-    private static void testFastNbtOpsParity() {
+    @Test
+    void testFastNbtOpsParity() {
         FastNbtOps fo = FastNbtOps.INSTANCE;
         NbtOps vo = NbtOps.INSTANCE;
 
@@ -790,7 +771,8 @@ public final class FastNbtTest {
                 .result().orElseThrow() instanceof FastListTag fl && fl.size() == 2, "mergeToList(empty, List)");
     }
 
-    private static void testKeyCacheTakeOwnershipAndScratchTrim() throws IOException {
+    @Test
+    void testKeyCacheTakeOwnershipAndScratchTrim() throws IOException {
         // 1. Expanded FastKeyCache lookup + cached FastStringTag identity in FastNbtOps.
         String[] newlyCached = {"p", "t", "i", "Blocks", "waterlogged", "UUIDMost", "honey_level", "cauldron"};
         FastCompoundTag kcTag = new FastCompoundTag();
@@ -855,7 +837,8 @@ public final class FastNbtTest {
                 "small write after scratch trim intact");
     }
 
-    private static void testStagedDuplicatesAndHoistedLists() throws IOException {
+    @Test
+    void testStagedDuplicatesAndHoistedLists() throws IOException {
         // 1. Duplicate keys in staged compound (both cached and uncached, plus nested compound).
         FastByteBuffer raw = new FastByteBuffer(512);
         raw.putByte(FastTag.TAG_COMPOUND);

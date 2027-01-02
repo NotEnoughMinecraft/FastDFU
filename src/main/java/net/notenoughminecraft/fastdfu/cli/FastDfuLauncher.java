@@ -96,7 +96,7 @@ public final class FastDfuLauncher {
             boolean autoDownload = resolveAutoDownload(selfPath);
             List<Path> mcJars;
             try {
-                mcJars = resolveMcJars(selfPath, autoDownload && !helpOnly);
+                mcJars = resolveMcJars(selfPath, autoDownload && !helpOnly, !helpOnly);
             } catch (IllegalStateException | IOException e) {
                 if (helpOnly) {
                     printFallbackUsage();
@@ -111,6 +111,9 @@ public final class FastDfuLauncher {
                 urls[i + 1] = mcJars.get(i).toUri().toURL();
             }
 
+            if (!helpOnly) {
+                ProgressLogger.log("Starting FastDFU...");
+            }
             Thread thread = Thread.currentThread();
             ClassLoader prevTcc = thread.getContextClassLoader();
             try (PatchingUrlClassLoader loader = new PatchingUrlClassLoader(urls, current)) {
@@ -176,7 +179,7 @@ public final class FastDfuLauncher {
         }
     }
 
-    private static List<Path> resolveMcJars(Path selfPath, boolean autoDownload)
+    private static List<Path> resolveMcJars(Path selfPath, boolean autoDownload, boolean logResolution)
             throws IOException, InterruptedException {
         String explicit = firstNonBlank(
                 System.getProperty("fastdfu.mcUnpacked"),
@@ -189,6 +192,9 @@ public final class FastDfuLauncher {
                         "FASTDFU_MC_UNPACKED directory does not contain unpacked Minecraft "
                                 + MC_VERSION + " jars: " + dir);
             }
+            if (logResolution) {
+                ProgressLogger.log("Using Minecraft " + MC_VERSION + " jars from " + dir);
+            }
             return jars;
         }
 
@@ -197,15 +203,22 @@ public final class FastDfuLauncher {
         List<Path> unpackedCandidates = new ArrayList<>();
         unpackedCandidates.add(cwd.resolve(".local/mc/" + MC_VERSION + "/unpacked"));
         if (jarDir != null) {
-            Path repoRoot = jarDir.getParent();
-            if (repoRoot != null) {
-                unpackedCandidates.add(repoRoot.resolve(".local/mc/" + MC_VERSION + "/unpacked"));
-            }
             unpackedCandidates.add(jarDir.resolve(".local/mc/" + MC_VERSION + "/unpacked"));
+            Path parent = jarDir.getParent();
+            if (parent != null) {
+                unpackedCandidates.add(parent.resolve(".local/mc/" + MC_VERSION + "/unpacked"));
+                Path grandParent = parent.getParent();
+                if (grandParent != null) {
+                    unpackedCandidates.add(grandParent.resolve(".local/mc/" + MC_VERSION + "/unpacked"));
+                }
+            }
         }
         for (Path dir : unpackedCandidates) {
             List<Path> jars = collectUnpackedJars(dir);
             if (jars != null) {
+                if (logResolution) {
+                    ProgressLogger.log("Using local Minecraft " + MC_VERSION + " jars from " + dir);
+                }
                 return jars;
             }
         }
@@ -217,9 +230,13 @@ public final class FastDfuLauncher {
         }
         serverCandidates.add(cwd.resolve(".local/mc/" + MC_VERSION + "/server.jar"));
         if (jarDir != null) {
-            Path repoRoot = jarDir.getParent();
-            if (repoRoot != null) {
-                serverCandidates.add(repoRoot.resolve(".local/mc/" + MC_VERSION + "/server.jar"));
+            Path parent = jarDir.getParent();
+            if (parent != null) {
+                serverCandidates.add(parent.resolve(".local/mc/" + MC_VERSION + "/server.jar"));
+                Path grandParent = parent.getParent();
+                if (grandParent != null) {
+                    serverCandidates.add(grandParent.resolve(".local/mc/" + MC_VERSION + "/server.jar"));
+                }
             }
             serverCandidates.add(jarDir.resolve("server.jar"));
         }
@@ -230,13 +247,19 @@ public final class FastDfuLauncher {
             if (Files.isRegularFile(candidate)) {
                 String hash = sha256File(candidate);
                 Path cacheDir = tempRoot.resolve("mc-" + MC_VERSION + "-" + hash.substring(0, 12));
-                return extractServerBundle(candidate, cacheDir, hash);
+                if (logResolution) {
+                    ProgressLogger.log("Found local server.jar at " + candidate);
+                }
+                return extractServerBundle(candidate, cacheDir, hash, logResolution);
             }
         }
 
         Path downloadedDir = tempRoot.resolve(DOWNLOADED_DIR_NAME);
         List<Path> cached = readReadyCache(downloadedDir);
         if (cached != null) {
+            if (logResolution) {
+                ProgressLogger.log("Using cached Minecraft " + MC_VERSION + " jars from " + downloadedDir);
+            }
             return cached;
         }
 
@@ -246,8 +269,8 @@ public final class FastDfuLauncher {
 
         throw new IllegalStateException(
                 "Could not find Minecraft " + MC_VERSION + " server jars.\n"
-                        + "Use build/fastdfu-standalone.jar (auto-downloads to temp), or run:\n"
-                        + "  python scripts/build.py --fetch\n"
+                        + "Use build/libs/fastdfu-0.1.0-standalone.jar (auto-downloads to temp), or run:\n"
+                        + "  ./gradlew prepareVanilla\n"
                         + "or place server.jar at .local/mc/" + MC_VERSION + "/server.jar "
                         + "(or set FASTDFU_MC_UNPACKED).");
     }
@@ -271,7 +294,7 @@ public final class FastDfuLauncher {
     private static List<Path> downloadAndExtractOfficialServer(Path tempRoot, Path targetDir)
             throws IOException, InterruptedException {
         Files.createDirectories(tempRoot);
-        System.err.println("[FastDFU] Minecraft " + MC_VERSION
+        ProgressLogger.log("Minecraft " + MC_VERSION
                 + " server.jar not found locally; downloading to temp (" + targetDir + ")...");
 
         HttpClient client = HttpClient.newBuilder()
@@ -279,25 +302,32 @@ public final class FastDfuLauncher {
                 .connectTimeout(CONNECT_TIMEOUT)
                 .build();
 
+        ProgressLogger.log("Fetching Mojang version manifest...");
         String manifestJson = fetchText(client, MANIFEST_URL);
         String versionMetaUrl = findVersionMetaUrl(manifestJson, MC_VERSION);
+        ProgressLogger.log("Fetching Minecraft " + MC_VERSION + " metadata...");
         String versionJson = fetchText(client, versionMetaUrl);
         ServerDownloadInfo info = parseServerDownloadInfo(versionJson);
 
         String suffix = ProcessHandle.current().pid() + "-" + System.nanoTime();
         Path tmpJar = tempRoot.resolve("server-" + MC_VERSION + "-" + suffix + ".jar.tmp");
         try {
-            String gotSha1 = downloadFileWithSha1(client, info.url(), tmpJar, info.expectedSize());
-            if (!info.sha1().equalsIgnoreCase(gotSha1)) {
+            long dlStart = System.nanoTime();
+            DownloadResult dl = downloadFileWithSha1(client, info.url(), tmpJar, info.expectedSize());
+            if (!info.sha1().equalsIgnoreCase(dl.sha1())) {
                 throw new IOException("SHA-1 mismatch for downloaded server.jar (expected "
-                        + info.sha1() + ", got " + gotSha1 + ")");
+                        + info.sha1() + ", got " + dl.sha1() + ")");
             }
-            System.err.println("[FastDFU] Verified server.jar (SHA-1 ok). Unpacking to temp...");
-            return extractServerBundle(tmpJar, targetDir, info.sha1().toLowerCase(Locale.ROOT));
+            double dlSec = (System.nanoTime() - dlStart) / 1_000_000_000.0;
+            ProgressLogger.log("Verified server.jar (" + ProgressLogger.formatBytes(dl.bytes())
+                    + ", SHA-1 ok, " + ProgressLogger.formatDuration(dlSec) + ").");
+            return extractServerBundle(tmpJar, targetDir, info.sha1().toLowerCase(Locale.ROOT), true);
         } finally {
             // Executed after JarFile inside extractServerBundle() is closed (required on Windows).
             try {
-                Files.deleteIfExists(tmpJar);
+                if (Files.deleteIfExists(tmpJar)) {
+                    ProgressLogger.log("Removed temporary server.jar.");
+                }
             } catch (IOException ignored) {
                 // Best-effort cleanup of temp download file.
             }
@@ -316,7 +346,10 @@ public final class FastDfuLauncher {
         return resp.body();
     }
 
-    private static String downloadFileWithSha1(HttpClient client, String url, Path dest, long expectedSize)
+    private record DownloadResult(String sha1, long bytes) {
+    }
+
+    private static DownloadResult downloadFileWithSha1(HttpClient client, String url, Path dest, long expectedSize)
             throws IOException, InterruptedException {
         HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                 .timeout(REQUEST_TIMEOUT)
@@ -326,6 +359,9 @@ public final class FastDfuLauncher {
         if (resp.statusCode() / 100 != 2) {
             throw new IOException("HTTP " + resp.statusCode() + " downloading " + url);
         }
+        long totalSize = expectedSize > 0
+                ? expectedSize
+                : resp.headers().firstValueAsLong("Content-Length").orElse(-1L);
 
         MessageDigest md;
         try {
@@ -336,7 +372,14 @@ public final class FastDfuLauncher {
 
         byte[] buf = new byte[65536];
         long total = 0;
-        int nextPct = 25;
+        long startNanos = System.nanoTime();
+        ProgressLogger.LiveLine live = new ProgressLogger.LiveLine();
+        if (totalSize > 0) {
+            live.update("Downloading server.jar: 0% (0 B/" + ProgressLogger.formatBytes(totalSize)
+                    + ") | -- | ETA --", true);
+        } else {
+            live.update("Downloading server.jar: 0 B | --", true);
+        }
         try (InputStream in = resp.body(); OutputStream out = Files.newOutputStream(dest)) {
             int n;
             while ((n = in.read(buf)) >= 0) {
@@ -346,16 +389,35 @@ public final class FastDfuLauncher {
                 md.update(buf, 0, n);
                 out.write(buf, 0, n);
                 total += n;
-                if (expectedSize > 0) {
-                    int pct = (int) ((total * 100L) / expectedSize);
-                    if (pct >= nextPct && nextPct <= 100) {
-                        System.err.println("[FastDFU] Downloading server.jar... " + nextPct + "%");
-                        nextPct += 25;
-                    }
+                double elapsedSec = (System.nanoTime() - startNanos) / 1_000_000_000.0;
+                String speed = elapsedSec > 0.05
+                        ? ProgressLogger.formatBytes((long) (total / elapsedSec)) + "/s"
+                        : "--";
+                if (totalSize > 0) {
+                    int pct = Math.min(99, (int) ((total * 100L) / totalSize));
+                    String eta = ProgressLogger.formatEta(total, totalSize, elapsedSec);
+                    live.update("Downloading server.jar: " + pct + "% ("
+                            + ProgressLogger.formatBytes(total) + "/" + ProgressLogger.formatBytes(totalSize)
+                            + ") | " + speed + " | ETA " + eta, false);
+                } else {
+                    live.update("Downloading server.jar: " + ProgressLogger.formatBytes(total)
+                            + " | " + speed, false);
                 }
             }
         }
-        return HexFormat.of().formatHex(md.digest());
+        double elapsedSec = (System.nanoTime() - startNanos) / 1_000_000_000.0;
+        String speed = elapsedSec > 0.001
+                ? ProgressLogger.formatBytes((long) (total / elapsedSec)) + "/s"
+                : "--";
+        if (totalSize > 0) {
+            live.finish("Downloaded server.jar: 100% ("
+                    + ProgressLogger.formatBytes(total) + "/" + ProgressLogger.formatBytes(totalSize)
+                    + ") in " + ProgressLogger.formatDuration(elapsedSec) + " (" + speed + ")");
+        } else {
+            live.finish("Downloaded server.jar: " + ProgressLogger.formatBytes(total)
+                    + " in " + ProgressLogger.formatDuration(elapsedSec) + " (" + speed + ")");
+        }
+        return new DownloadResult(HexFormat.of().formatHex(md.digest()), total);
     }
 
     private record ServerDownloadInfo(String url, String sha1, long expectedSize) {
@@ -404,7 +466,7 @@ public final class FastDfuLauncher {
         return new ServerDownloadInfo(urlStr, sha1Str.toLowerCase(Locale.ROOT), size);
     }
 
-    private static List<Path> extractServerBundle(Path serverJar, Path cacheDir, String markerHash)
+    private static List<Path> extractServerBundle(Path serverJar, Path cacheDir, String markerHash, boolean logProgress)
             throws IOException {
         try (JarFile jar = new JarFile(serverJar.toFile(), false)) {
             List<String> entries = new ArrayList<>();
@@ -426,7 +488,9 @@ public final class FastDfuLauncher {
             entries.addAll(libs);
 
             if (!isCacheReady(cacheDir, markerHash, entries)) {
-                extractEntriesToCache(jar, entries, cacheDir, markerHash);
+                extractEntriesToCache(jar, entries, cacheDir, markerHash, logProgress);
+            } else if (logProgress) {
+                ProgressLogger.log("Using cached unpacked jars from " + cacheDir);
             }
             return toPaths(cacheDir, entries);
         }
@@ -484,13 +548,44 @@ public final class FastDfuLauncher {
         return true;
     }
 
-    private static void extractEntriesToCache(JarFile jar, List<String> entries, Path cacheDir, String hash)
+    private static void extractEntriesToCache(
+            JarFile jar, List<String> entries, Path cacheDir, String hash, boolean logProgress)
             throws IOException {
         Path parent = cacheDir.getParent();
         Files.createDirectories(parent);
         String suffix = ProcessHandle.current().pid() + "-" + System.nanoTime();
         Path tmpDir = parent.resolve(cacheDir.getFileName().toString() + ".tmp-" + suffix);
         Files.createDirectories(tmpDir);
+
+        long totalBytes = 0L;
+        boolean allSizesKnown = true;
+        for (String rel : entries) {
+            JarEntry entry = jar.getJarEntry(rel);
+            if (entry == null) {
+                throw new IOException("Missing entry in server.jar: " + rel);
+            }
+            long sz = entry.getSize();
+            if (sz < 0) {
+                allSizesKnown = false;
+            } else {
+                totalBytes += sz;
+            }
+        }
+
+        ProgressLogger.LiveLine live = logProgress ? new ProgressLogger.LiveLine() : null;
+        long startNanos = System.nanoTime();
+        int totalFiles = entries.size();
+        if (live != null) {
+            String sizeInfo = allSizesKnown && totalBytes > 0
+                    ? " (" + ProgressLogger.formatBytes(totalBytes) + ")"
+                    : "";
+            ProgressLogger.log("Unpacking " + totalFiles + " jars" + sizeInfo + " to " + cacheDir + "...");
+            live.resetTimer();
+        }
+
+        long extractedBytes = 0L;
+        int extractedFiles = 0;
+        byte[] copyBuf = new byte[65536];
         try {
             for (String rel : entries) {
                 JarEntry entry = jar.getJarEntry(rel);
@@ -499,8 +594,32 @@ public final class FastDfuLauncher {
                 }
                 Path dest = resolveSafe(tmpDir, rel);
                 Files.createDirectories(dest.getParent());
-                try (InputStream in = jar.getInputStream(entry)) {
-                    Files.copy(in, dest, StandardCopyOption.REPLACE_EXISTING);
+                try (InputStream in = jar.getInputStream(entry); OutputStream out = Files.newOutputStream(dest)) {
+                    int n;
+                    while ((n = in.read(copyBuf)) >= 0) {
+                        if (n == 0) {
+                            continue;
+                        }
+                        out.write(copyBuf, 0, n);
+                        extractedBytes += n;
+                    }
+                }
+                extractedFiles++;
+                if (live != null && extractedFiles < totalFiles) {
+                    double elapsedSec = (System.nanoTime() - startNanos) / 1_000_000_000.0;
+                    if (allSizesKnown && totalBytes > 0) {
+                        int pct = Math.min(99, (int) ((extractedBytes * 100L) / totalBytes));
+                        String eta = ProgressLogger.formatEta(extractedBytes, totalBytes, elapsedSec);
+                        live.update("Unpacking server.jar: " + pct + "% ("
+                                + extractedFiles + "/" + totalFiles + " jars, "
+                                + ProgressLogger.formatBytes(extractedBytes) + "/"
+                                + ProgressLogger.formatBytes(totalBytes) + ") | ETA " + eta, false);
+                    } else {
+                        int pct = Math.min(99, (int) ((extractedFiles * 100L) / totalFiles));
+                        String eta = ProgressLogger.formatEta(extractedFiles, totalFiles, elapsedSec);
+                        live.update("Unpacking server.jar: " + pct + "% ("
+                                + extractedFiles + "/" + totalFiles + " jars) | ETA " + eta, false);
+                    }
                 }
             }
             StringBuilder markerContent = new StringBuilder(hash.length() + entries.size() * 64);
@@ -525,6 +644,12 @@ public final class FastDfuLauncher {
                     return;
                 }
                 throw e;
+            }
+            if (live != null) {
+                double elapsedSec = (System.nanoTime() - startNanos) / 1_000_000_000.0;
+                live.finish("Unpacked " + totalFiles + " jars ("
+                        + ProgressLogger.formatBytes(extractedBytes) + ") in "
+                        + ProgressLogger.formatDuration(elapsedSec) + " (cache: " + cacheDir + ").");
             }
         } finally {
             if (Files.exists(tmpDir)) {
@@ -617,7 +742,7 @@ public final class FastDfuLauncher {
 
     private static void printFallbackUsage() {
         System.out.println("""
-                Usage: java -jar fastdfu-standalone.jar --world <dir> [options]
+                Usage: java -jar fastdfu-0.1.0-standalone.jar --world <dir> [options]
 
                 Options:
                   --world <dir>                Source world directory

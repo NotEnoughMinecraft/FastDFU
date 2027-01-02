@@ -8,7 +8,7 @@ VANILLA_OUT="${FASTDFU_VANILLA_OUT_DIR:-$ROOT_DIR/.local/runs/vanilla-out}"
 EDGE_ROOT="${FASTDFU_EDGE_DIR:-$ROOT_DIR/.local/runs/edge-cases}"
 VANILLA_EDGE_OUT="${FASTDFU_VANILLA_EDGE_OUT_DIR:-$ROOT_DIR/.local/runs/vanilla-edge-out}"
 OUT_ROOT="${FASTDFU_E2E_OUT_DIR:-$ROOT_DIR/.local/runs/e2e-suite}"
-JAR_PATH="$ROOT_DIR/build/fastdfu.jar"
+JAR_PATH="$(find "$ROOT_DIR/build/libs" -maxdepth 1 -name 'fastdfu-*.jar' ! -name '*-standalone.jar' 2>/dev/null | sort | tail -n 1 || true)"
 AOT_PATH="$ROOT_DIR/build/fastdfu.aot"
 source "$ROOT_DIR/scripts/lib/common.sh"
 JAVA_BIN="${JAVA_BIN:-$(find_java 25)}"
@@ -33,7 +33,7 @@ Options:
   --threads N           Worker threads (default: $THREADS)
   --deflate-level L     Deflate level -1|0..12 (default: $DEFLATE_LEVEL)
   --no-aot              Disable -XX:AOTCache even if build/fastdfu.aot exists
-  --no-agent            Disable -javaagent:build/fastdfu.jar
+  --no-agent            Disable -javaagent:<fastdfu-jar>
   --skip-edge           Skip the 10 edge-case torture saves
   --skip-special        Skip determinism / eraseCache / lz4 special checks
   --boot-check          Boot upgraded seed worlds in vanilla 26.4.1 server
@@ -56,8 +56,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ ! -f "$JAR_PATH" ]]; then
-  echo "ERROR: missing $JAR_PATH (run scripts/build.sh)" >&2
+if [[ -z "$JAR_PATH" || ! -f "$JAR_PATH" ]]; then
+  echo "ERROR: missing fastdfu jar under $ROOT_DIR/build/libs (run ./gradlew build)" >&2
   exit 1
 fi
 

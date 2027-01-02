@@ -22,7 +22,7 @@ All numbers below were measured directly on a quiet VM against Minecraft Java Ed
 
 ## 2. Unit Test Suites
 
-All 4 Java test suites (`scripts/build.sh --test`) compile with zero errors/warnings and pass:
+All 4 Java test suites (`./gradlew test`) compile with zero errors/warnings and pass:
 
 | Suite | Result |
 |---|---|
@@ -122,7 +122,7 @@ All 6 FastDFU-upgraded worlds from `scripts/run_e2e_suite.sh --boot-check` boote
 
 ```bash
 ./scripts/fetch-vanilla.sh
-./scripts/build.sh --test --aot
+./gradlew build aotCache
 python3 scripts/test_verify_diff.py
 ./scripts/gen_vanilla_worlds.sh
 ./scripts/gen_vanilla_worlds.sh --profile large 1.21.11
